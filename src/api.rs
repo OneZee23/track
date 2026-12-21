@@ -19,9 +19,9 @@ use tokio_stream::StreamExt;
 use crate::db::Database;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::models::{
-    ArchiveDoneInput, BoardEvent, CreateColumnInput, CreateCommentInput, CreateSpaceInput,
-    CreateSubtaskInput, CreateTaskInput, MoveTaskInput, TaskFilter, UpdateColumnInput,
-    UpdateSubtaskInput, UpdateTaskInput,
+    ArchiveDoneInput, BoardEvent, CreateAttachmentInput, CreateColumnInput, CreateCommentInput,
+    CreateSpaceInput, CreateSubtaskInput, CreateTaskInput, MoveTaskInput, TaskFilter,
+    UpdateColumnInput, UpdateSubtaskInput, UpdateTaskInput,
 };
 use crate::ui;
 
@@ -32,6 +32,7 @@ pub struct AppState {
     pub db: Database,
     pub events: broadcast::Sender<BoardEvent>,
     pub auth_token: Option<String>,
+    pub local_desktop: bool,
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -166,12 +167,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/move", post(move_task))
         .route("/api/tasks/{id}/subtasks", post(add_subtask))
         .route("/api/tasks/{id}/comments", post(add_comment))
+        .route("/api/tasks/{id}/attachments", post(add_attachment))
         .route("/api/tasks/archive-done", post(archive_done))
         // Subtasks
         .route(
             "/api/subtasks/{id}",
             patch(update_subtask).delete(delete_subtask),
         )
+        // Local file & folder attachments
+        .route("/api/attachments/{id}", delete(delete_attachment))
+        .route("/api/attachments/{id}/open", post(open_attachment))
+        .route("/api/system/pick-paths", post(pick_local_paths))
         // Streamable HTTP MCP endpoint (POST JSON-RPC 2.0; GET returns 405 per MCP spec)
         .route("/mcp", post(mcp_http_handler).get(mcp_method_not_allowed))
         .layer(middleware::from_fn(validate_origin))
@@ -264,6 +270,7 @@ async fn get_bootstrap(
     }
     match state.db.bootstrap(
         state.auth_token.is_some(),
+        state.local_desktop,
         q.include_archived.unwrap_or(false),
     ) {
         Ok(payload) => Json(payload).into_response(),
@@ -585,6 +592,191 @@ async fn add_comment(
     }
 }
 
+async fn add_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<CreateAttachmentInput>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    match state.db.add_attachment(&id, input) {
+        Ok(att) => {
+            state.emit("attachment.created", Some(att.task_id.clone()));
+            (StatusCode::CREATED, Json(att)).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn delete_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    match state.db.delete_attachment(&id) {
+        Ok(()) => {
+            state.emit("attachment.deleted", Some(id));
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => api_err(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct OpenAttachmentInput {
+    #[serde(default)]
+    reveal: bool,
+}
+
+async fn open_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<OpenAttachmentInput>>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    if !state.local_desktop {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "Открытие локальных файлов доступно только в настольном приложении Track",
+        );
+    }
+    let att = match state.db.get_attachment(&id) {
+        Ok(a) => a,
+        Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    if !att.exists {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            "Файл или папка не найдены на диске (возможно, перемещены)",
+        );
+    }
+
+    let reveal = body.map(|b| b.reveal).unwrap_or(false);
+    let path = att.path.clone();
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = {
+        let mut cmd = std::process::Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(&path).spawn()
+    };
+
+    #[cfg(target_os = "linux")]
+    let spawn_res = {
+        let target = if reveal {
+            std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from(&path))
+        } else {
+            std::path::PathBuf::from(&path)
+        };
+        std::process::Command::new("xdg-open").arg(target).spawn()
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let spawn_res: std::io::Result<std::process::Child> = {
+        let _ = (reveal, path);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unsupported platform",
+        ))
+    };
+
+    match spawn_res {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Не удалось открыть: {}", e),
+        ),
+    }
+}
+
+async fn pick_local_paths(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    if !state.local_desktop {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "Выбор файлов доступен только в настольном приложении Track",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+ObjC.import("AppKit");
+const app = $.NSApplication.sharedApplication;
+app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+const panel = $.NSOpenPanel.openPanel;
+panel.canChooseFiles = true;
+panel.canChooseDirectories = true;
+panel.allowsMultipleSelection = true;
+panel.resolvesAliases = true;
+panel.prompt = $("Прикрепить");
+panel.title = $("Выбрать файлы или папки");
+app.activateIgnoringOtherApps(true);
+const result = panel.runModal;
+const paths = [];
+if (result === $.NSModalResponseOK) {
+  const urls = panel.URLs;
+  for (let i = 0; i < urls.count; i++) {
+    paths.push(ObjC.unwrap(urls.objectAtIndex(i).path));
+  }
+}
+JSON.stringify(paths);
+"#;
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("osascript")
+                .args(["-l", "JavaScript", "-e", script])
+                .output()
+        })
+        .await;
+
+        match output {
+            Ok(Ok(out)) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let paths: Vec<String> = serde_json::from_str(raw.trim()).unwrap_or_default();
+                Json(json!({ "paths": paths })).into_response()
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                api_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Не удалось открыть диалог выбора: {}", stderr.trim()),
+                )
+            }
+            Ok(Err(e)) => api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Ошибка запуска диалога: {}", e),
+            ),
+            Err(e) => api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Ошибка потока диалога: {}", e),
+            ),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        api_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Диалог выбора файлов поддерживается на macOS; вставь путь вручную",
+        )
+    }
+}
+
 async fn archive_done(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -686,6 +878,7 @@ mod tests {
             db,
             events,
             auth_token: auth_token.map(String::from),
+            local_desktop: false,
         };
         (build_router(state), path)
     }
@@ -883,6 +1076,83 @@ mod tests {
         let body = body_json(resp).await;
         assert_eq!(body["result"]["serverInfo"]["name"], "trk");
 
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn attachments_crud_and_desktop_guard() {
+        let (app, path) = test_router(None);
+        let tmp_dir = std::env::temp_dir().join(format!("track-api-att-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Add attachment to seeded task WRK-1
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tasks/WRK-1/attachments")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path": tmp_dir.display().to_string(),
+                            "note": "Workspace folder"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let att = body_json(resp).await;
+        let att_id = att["id"].as_str().unwrap().to_string();
+        assert_eq!(att["kind"], "dir");
+        assert_eq!(att["exists"], true);
+
+        // Open and picker endpoints must return 403 when local_desktop is false
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/attachments/{}/open", att_id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/system/pick-paths")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Delete attachment
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/attachments/{}", att_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         cleanup(&path);
     }
 }

@@ -5,12 +5,14 @@ pub const APP_JS: &str = r##"(() => {
     tasks: [],
     labels: [],
     authEnabled: false,
+    localDesktop: false,
     activeNav: 'all', // all | focus | archive | space:<id>
     viewMode: localStorage.getItem('trk_view') || 'board',
     mobileColSlug: localStorage.getItem('trk_mobile_col') || 'backlog',
     searchQuery: '',
     activeTaskDetail: null,
-    createDraft: { spaceId: '', statusId: '', priority: 0, labels: [] },
+    descEditing: false,
+    createDraft: { spaceId: '', statusId: '', priority: 0, labels: [], attachments: [] },
     draggingTaskId: null,
     cmdSelectedIdx: 0,
     inlineAddColId: null,
@@ -26,49 +28,46 @@ pub const APP_JS: &str = r##"(() => {
     { value: 4, label: 'Низкий' },
   ];
 
-  // Things 3 harmonized tag palette (calm soft chips, crisp contrast in both dark & light)
-  const T3_TAG_PALETTE_DARK = [
-    { bg: 'rgba(56, 178, 110, 0.18)', fg: '#73E2A2' }, // Warm Green
-    { bg: 'rgba(59, 158, 255, 0.18)', fg: '#7CC0FF' }, // Things Blue
-    { bg: 'rgba(255, 213, 46, 0.16)', fg: '#FFE066' }, // Things Yellow
-    { bg: 'rgba(42, 195, 178, 0.18)', fg: '#68DED0' }, // Things Teal
-    { bg: 'rgba(255, 59, 102, 0.17)', fg: '#FF809B' }, // Things Coral
-    { bg: 'rgba(217, 190, 132, 0.17)', fg: '#E6CFA0' }, // Things Sand
-  ];
-
-  const T3_TAG_PALETTE_LIGHT = [
-    { bg: 'rgba(46, 163, 99, 0.14)', fg: '#1E7A47' },
-    { bg: 'rgba(59, 158, 255, 0.14)', fg: '#0E66C2' },
-    { bg: 'rgba(234, 179, 8, 0.18)', fg: '#946200' },
-    { bg: 'rgba(42, 195, 178, 0.16)', fg: '#0F766E' },
-    { bg: 'rgba(255, 59, 102, 0.13)', fg: '#C81E47' },
-    { bg: 'rgba(180, 145, 78, 0.16)', fg: '#7C5D22' },
-  ];
-
-  function tagColors(label) {
+  function renderTag(label) {
+    const tones = ['green', 'blue', 'gold', 'teal', 'rose', 'sand'];
     let h = 2166136261;
     const s = String(label || '').toLowerCase();
     for (let i = 0; i < s.length; i++) {
       h ^= s.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
-    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-    const pal = isLight ? T3_TAG_PALETTE_LIGHT : T3_TAG_PALETTE_DARK;
-    return pal[Math.abs(h) % pal.length];
+    return `<span class="t3-tag ${tones[Math.abs(h) % tones.length]}">${escapeHtml(label)}</span>`;
   }
 
   const $ = (id) => document.getElementById(id);
 
-  // Theme — defaults to Things 3 Dark Mode exact graphite palette
+  if (window.__TRK_MACOS__) {
+    document.documentElement.classList.add('is-macos-app');
+    document.addEventListener('mousedown', (event) => {
+      if (event.button !== 0 || event.ctrlKey || !event.target.closest('[data-window-drag]')) return;
+      if (event.target.closest('button, input, textarea, select, a, label, [contenteditable]')) return;
+      event.preventDefault();
+      window.ipc.postMessage('drag');
+    });
+  }
+
+  const scrollTimers = new WeakMap();
+  document.addEventListener('scroll', ({ target }) => {
+    if (!(target instanceof HTMLElement)) return;
+    target.classList.add('scrolling');
+    clearTimeout(scrollTimers.get(target));
+    scrollTimers.set(target, setTimeout(() => target.classList.remove('scrolling'), 750));
+  }, { capture: true, passive: true });
+
   applyTheme(localStorage.getItem('trk_theme_v1') || 'dark');
   function applyTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('trk_theme_v1', theme);
     const lbl = $('themeLabel');
-    if (lbl) lbl.textContent = theme === 'dark' ? 'Светлая тема' : 'Тёмная тема';
+    lbl.textContent = theme === 'dark' ? 'Светлая тема' : 'Тёмная тема';
+    $('themeToggleBtn').title = lbl.textContent;
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) metaTheme.content = theme === 'dark' ? '#22252A' : '#FFFFFF';
-    if (state.tasks.length) renderView();
+    if (metaTheme) metaTheme.content = getComputedStyle(document.documentElement).getPropertyValue('--bg-app').trim();
   }
 
   function escapeHtml(str) {
@@ -78,6 +77,208 @@ pub const APP_JS: &str = r##"(() => {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
+
+  function sanitizeHref(raw) {
+    const trimmed = String(raw || '').trim();
+    if (/^(https?:\/\/|mailto:)/i.test(trimmed)) return trimmed;
+    return null;
+  }
+
+  function renderInlineMarkdown(text) {
+    const tokens = [];
+    const hold = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0000T${idx}\u0000`;
+    };
+
+    // 1) Inline code first so nothing inside backticks is parsed
+    let s = escapeHtml(text).replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${code}</code>`));
+
+    // 2) Markdown links [label](url)
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+      const safe = sanitizeHref(url.replace(/&amp;/g, '&'));
+      if (!safe) return m;
+      return hold(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    });
+
+    // 3) Bare http(s) URLs
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, (m, pre, url) => {
+      let clean = url;
+      let tail = '';
+      while (/[.,;:!?)]$/.test(clean)) {
+        tail = clean.slice(-1) + tail;
+        clean = clean.slice(0, -1);
+      }
+      const safe = sanitizeHref(clean.replace(/&amp;/g, '&'));
+      if (!safe) return m;
+      return pre + hold(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${clean}</a>`) + tail;
+    });
+
+    // 4) Bold, strikethrough, italic (safe for Cyrillic & snake_case)
+    s = s.replace(/\*\*([^\n*](?:[\s\S]*?[^\n*])?)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/__([^\n_](?:[\s\S]*?[^\n_])?)__/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^\n~](?:[\s\S]*?[^\n~])?)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[\s([{"«])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,;:!?)\]}"»])/g, '$1<em>$2</em>');
+    s = s.replace(/(^|[\s([{"«])_([^\s_](?:[^_\n]*?[^\s_])?)_(?=$|[\s.,;:!?)\]}"»])/g, '$1<em>$2</em>');
+
+    return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
+  function renderMarkdown(src, opts = {}) {
+    const raw = String(src || '').replace(/\r\n?/g, '\n');
+    if (!raw.trim()) return '';
+    const lines = raw.split('\n');
+    const out = [];
+    let i = 0;
+
+    const isBlockStart = (ln) =>
+      /^\s*```/.test(ln) ||
+      /^\s{0,3}#{1,4}\s+/.test(ln) ||
+      /^\s*([-*_])\1{2,}\s*$/.test(ln) ||
+      /^\s*>\s?/.test(ln) ||
+      /^\s*[-*+•]\s+/.test(ln) ||
+      /^\s*\d+\.\s+/.test(ln);
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      // Fenced code block
+      if (/^\s*```/.test(line)) {
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !/^\s*```/.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+        continue;
+      }
+
+      // Heading
+      const hm = line.match(/^\s{0,3}(#{1,4})\s+(.*)$/);
+      if (hm) {
+        const lvl = hm[1].length;
+        out.push(`<h${lvl}>${renderInlineMarkdown(hm[2].trim())}</h${lvl}>`);
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+        out.push('<hr />');
+        i++;
+        continue;
+      }
+
+      // GFM Table
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(lines[i + 1])) {
+        const splitRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+        const headers = splitRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          rows.push(splitRow(lines[i]));
+          i++;
+        }
+        const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead>`;
+        const tbody = rows.length
+          ? `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMarkdown(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+          : '';
+        out.push(`<table>${thead}${tbody}</table>`);
+        continue;
+      }
+
+      // Blockquote
+      if (/^\s*>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+          i++;
+        }
+        out.push(`<blockquote>${renderMarkdown(qLines.join('\n'), { ...opts, interactiveCheckboxes: false })}</blockquote>`);
+        continue;
+      }
+
+      // Unordered / Checklist
+      if (/^\s*[-*+•]\s+/.test(line)) {
+        const items = [];
+        let allCheck = true;
+        while (i < lines.length && /^\s*[-*+•]\s+/.test(lines[i])) {
+          const lineIdx = i;
+          const body = lines[i].replace(/^\s*[-*+•]\s+/, '');
+          const cb = body.match(/^\[( |x|X)\]\s+(.*)$/);
+          if (cb) {
+            const checked = cb[1].toLowerCase() === 'x';
+            items.push({ check: true, checked, text: cb[2], lineIdx });
+          } else {
+            allCheck = false;
+            items.push({ check: false, text: body, lineIdx });
+          }
+          i++;
+        }
+        const cls = allCheck ? ' class="md-checklist"' : '';
+        const lis = items
+          .map((it) => {
+            if (it.check) {
+              const attr = opts.interactiveCheckboxes ? `data-md-cb-line="${it.lineIdx}"` : 'disabled';
+              return `<li class="md-check-item ${it.checked ? 'checked' : ''}"><input type="checkbox" class="task-check" ${it.checked ? 'checked' : ''} ${attr} /><span>${renderInlineMarkdown(it.text)}</span></li>`;
+            }
+            return `<li>${renderInlineMarkdown(it.text)}</li>`;
+          })
+          .join('');
+        out.push(`<ul${cls}>${lis}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
+          i++;
+        }
+        out.push(`<ol>${items.map((t) => `<li>${renderInlineMarkdown(t)}</li>`).join('')}</ol>`);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+        pLines.push(lines[i]);
+        i++;
+      }
+      out.push(`<p>${pLines.map(renderInlineMarkdown).join('<br />')}</p>`);
+    }
+
+    return out.join('');
+  }
+
+  function toggleMarkdownCheckbox(src, lineIndex, checked) {
+    const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+    if (lineIndex < 0 || lineIndex >= lines.length) return src;
+    lines[lineIndex] = lines[lineIndex].replace(/^(\s*[-*+•]\s+)\[( |x|X)\]/, `$1[${checked ? 'x' : ' '}]`);
+    return lines.join('\n');
+  }
+
+  function formatBytes(bytes) {
+    if (bytes == null) return '';
+    if (bytes < 1024) return `${bytes} Б`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} КБ`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} МБ`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} ГБ`;
+  }
+
+  const ICON_CLIP = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none"><path d="M11.2 4.8L6.1 9.9a1.6 1.6 0 1 0 2.3 2.3l5.1-5.1a3.2 3.2 0 1 0-4.5-4.5L3.6 8a4.8 4.8 0 0 0 6.8 6.8l4.2-4.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const ICON_FOLDER = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.5A1.5 1.5 0 0 1 3.3 3h3l1.4 1.5h5A1.5 1.5 0 0 1 14.2 6v5.5A1.5 1.5 0 0 1 12.7 13H3.3a1.5 1.5 0 0 1-1.5-1.5v-7z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`;
+  const ICON_FILE = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M9 2.2V5.8h3.5" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`;
+  const ICON_FINDER = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const ICON_COPY = `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"><rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.6" stroke="currentColor" stroke-width="1.35"/><path d="M10.8 5.2V3.8a1.5 1.5 0 0 0-1.5-1.5H3.8a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h1.4" stroke="currentColor" stroke-width="1.35"/></svg>`;
 
   function toast(msg) {
     const c = $('toastContainer');
@@ -145,7 +346,7 @@ pub const APP_JS: &str = r##"(() => {
 
   // Things 3 Pie-Chart Progress Circle (exact match to project circles in screenshot!)
   function statusIcon(col, size = 16) {
-    const c = col?.color || '#8E95A2';
+    const c = escapeHtml(col?.color || '#8E95A2');
     const kind = col?.kind || (col?.is_done ? 'completed' : 'unstarted');
     if (col?.is_done || kind === 'completed') {
       return iconT3Logbook(size);
@@ -261,7 +462,7 @@ pub const APP_JS: &str = r##"(() => {
   function autoResizeTextarea(el) {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = Math.max(el.scrollHeight, 76) + 'px';
+    el.style.height = el.scrollHeight + 'px';
   }
 
   // Popover engine
@@ -278,7 +479,7 @@ pub const APP_JS: &str = r##"(() => {
     const rect = anchorEl.getBoundingClientRect();
     const popRect = p.getBoundingClientRect();
     let top = rect.bottom + 6;
-    let left = rect.left;
+    let left = anchorEl.closest('#drawerProps') ? rect.right - popRect.width : rect.left;
     if (top + popRect.height > window.innerHeight - 12) {
       top = Math.max(12, rect.top - popRect.height - 6);
     }
@@ -286,7 +487,7 @@ pub const APP_JS: &str = r##"(() => {
       left = Math.max(12, window.innerWidth - popRect.width - 12);
     }
     p.style.top = `${top}px`;
-    p.style.left = `${left}px`;
+    p.style.left = `${Math.max(12, left)}px`;
     if (bindFn) bindFn(p);
   }
 
@@ -377,6 +578,7 @@ pub const APP_JS: &str = r##"(() => {
     state.tasks = data.tasks;
     state.labels = data.labels;
     state.authEnabled = data.auth_enabled;
+    state.localDesktop = Boolean(data.local_desktop);
 
     if (!state.columns.some((c) => c.slug === state.mobileColSlug) && state.columns.length) {
       state.mobileColSlug = state.columns[0].slug;
@@ -497,8 +699,10 @@ pub const APP_JS: &str = r##"(() => {
     const clearBtn = $('boardSearchClear');
     if (clearBtn) clearBtn.classList.toggle('visible', Boolean(state.searchQuery));
 
+    $('viewModeSwitch').hidden = state.activeNav === 'archive';
     document.querySelectorAll('#viewModeSwitch button').forEach((b) => {
       b.classList.toggle('active', b.dataset.view === state.viewMode);
+      b.setAttribute('aria-pressed', b.dataset.view === state.viewMode);
     });
   }
 
@@ -528,7 +732,7 @@ pub const APP_JS: &str = r##"(() => {
   function renderMobileTabs() {
     const tasks = getFilteredTasks();
     const tabs = $('mobileColTabs');
-    tabs.style.display = state.viewMode === 'board' ? '' : 'none';
+    tabs.style.display = state.viewMode === 'board' && state.activeNav !== 'archive' ? '' : 'none';
     tabs.innerHTML = state.columns
       .map((col) => {
         const cnt = tasks.filter((t) => t.status_id === col.id).length;
@@ -554,6 +758,7 @@ pub const APP_JS: &str = r##"(() => {
 
   function renderView() {
     if (state.viewMode === 'list' || state.activeNav === 'archive') {
+      $('boardScroll').hidden = true;
       $('boardContainer').style.display = 'none';
       $('listContainer').style.display = 'block';
       renderList();
@@ -570,29 +775,28 @@ pub const APP_JS: &str = r##"(() => {
     const createdStr = formatCreatedDate(t.created_at);
     const age = getColumnAge(t.status_changed_at || t.updated_at || t.created_at, isDone);
 
-    const tagEls = [];
-    (t.labels || []).slice(0, 3).forEach((l) => {
-      const c = tagColors(l);
-      tagEls.push(`<span class="t3-tag" style="background:${c.bg};color:${c.fg}">${escapeHtml(l)}</span>`);
-    });
+    const tagEls = (t.labels || []).slice(0, 3).map(renderTag);
     if (t.subtask_total > 0) {
       tagEls.push(`<span class="subtask-pill">${ICON_CHECK}<span>${t.subtask_done}/${t.subtask_total}</span></span>`);
+    }
+    if (t.attachment_count > 0) {
+      tagEls.push(`<span class="attach-pill" title="Файлы и папки: ${t.attachment_count}">${ICON_CLIP}<span>${t.attachment_count}</span></span>`);
     }
 
     const tagsBlock = tagEls.length ? `<div class="card-tags">${tagEls.join('')}</div>` : '';
     const ageTitle = `Создана ${createdStr} · В колонке «${col?.name || ''}»: ${age.longLabel}`;
 
     return `
-      <article class="card ${isDone ? 'done-card' : ''}" draggable="true" data-task-id="${t.id}" data-pos="${t.position}">
+      <article class="card ${isDone ? 'done-card' : ''}" draggable="true" tabindex="0" role="button" data-task-id="${t.id}" data-pos="${t.position}">
         <div class="card-title">${escapeHtml(t.title)}</div>
         ${tagsBlock}
         <div class="card-footer">
           <div class="card-key-group">
             ${spaceBadge(t.space_color, t.space_name)}
             <span class="card-key">${escapeHtml(t.key)}</span>
+            ${prio}
           </div>
           <div class="card-meta-right">
-            ${prio}
             <span class="card-age" title="${escapeHtml(ageTitle)}">
               <span>${createdStr}</span>
               <span class="age-pill ${age.cls}">${age.shortLabel}</span>
@@ -625,7 +829,7 @@ pub const APP_JS: &str = r##"(() => {
             : `<button class="quick-add-btn" data-quick-add="${col.id}">+ Добавить задачу</button>`;
 
         return `
-          <div class="column ${mobileActive}" data-col-id="${col.id}">
+          <div class="column ${mobileActive} ${colTasks.length ? '' : 'empty'}" data-col-id="${col.id}">
             <div class="column-header">
               ${statusIcon(col, 16)}
               <span class="column-title">${escapeHtml(col.name)}</span>
@@ -646,11 +850,38 @@ pub const APP_JS: &str = r##"(() => {
       .join('');
 
     bindBoardInteractions();
+    updateBoardScroll();
+  }
+
+  function updateBoardScroll() {
+    const board = $('boardContainer');
+    const end = board.scrollWidth - board.clientWidth;
+    $('boardScroll').hidden = end <= 1;
+    $('prevColumn').disabled = board.scrollLeft <= 1;
+    $('nextColumn').disabled = board.scrollLeft >= end - 1;
+  }
+
+  function scrollBoard(direction) {
+    const [first, second] = $('boardContainer').children;
+    if (!second) return;
+    $('boardContainer').scrollBy({ left: direction * (second.offsetLeft - first.offsetLeft) });
+  }
+
+  $('boardContainer').addEventListener('scroll', updateBoardScroll, { passive: true });
+  new ResizeObserver(updateBoardScroll).observe($('boardContainer'));
+  $('prevColumn').onclick = () => scrollBoard(-1);
+  $('nextColumn').onclick = () => scrollBoard(1);
+
+  function activateOnKey(event) {
+    if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    event.currentTarget.click();
   }
 
   function bindBoardInteractions() {
     document.querySelectorAll('.card').forEach((card) => {
       card.onclick = () => openTaskDrawer(card.dataset.taskId);
+      card.onkeydown = activateOnKey;
       card.addEventListener('dragstart', (e) => {
         state.draggingTaskId = card.dataset.taskId;
         card.classList.add('dragging');
@@ -792,7 +1023,27 @@ pub const APP_JS: &str = r##"(() => {
     }
 
     wrap.querySelectorAll('[data-list-task]').forEach((row) => {
-      row.onclick = () => openTaskDrawer(row.dataset.listTask);
+      row.onclick = (event) => {
+        if (!event.target.closest('input')) openTaskDrawer(row.dataset.listTask);
+      };
+      row.onkeydown = activateOnKey;
+    });
+
+    wrap.querySelectorAll('[data-complete]').forEach((checkbox) => {
+      checkbox.onchange = async () => {
+        checkbox.disabled = true;
+        try {
+          await api(`/api/tasks/${checkbox.dataset.complete}/move`, {
+            method: 'POST',
+            body: JSON.stringify({ status: checkbox.dataset.destination }),
+          });
+          await loadBootstrap();
+        } catch (err) {
+          checkbox.checked = !checkbox.checked;
+          checkbox.disabled = false;
+          toast('Ошибка: ' + err.message);
+        }
+      };
     });
   }
 
@@ -800,22 +1051,21 @@ pub const APP_JS: &str = r##"(() => {
     const col = state.columns.find((c) => c.id === t.status_id);
     const createdStr = formatCreatedDate(t.created_at);
     const age = getColumnAge(t.status_changed_at || t.updated_at || t.created_at, col?.is_done);
-    const tags = (t.labels || [])
-      .slice(0, 2)
-      .map((l) => {
-        const c = tagColors(l);
-        return `<span class="t3-tag desktop-only" style="background:${c.bg};color:${c.fg}">${escapeHtml(l)}</span>`;
-      })
-      .join('');
+    const tags = (t.labels || []).slice(0, 2).map(renderTag).join('');
+    const destination = state.columns.find((c) => c.is_done !== col?.is_done);
+    const action = col?.is_done ? 'Вернуть в работу' : 'Завершить';
 
     return `
-      <div class="list-row" data-list-task="${t.id}">
-        ${spaceBadge(t.space_color, t.space_name)}
-        <span class="card-key" style="min-width:60px">${escapeHtml(t.key)}</span>
+      <div class="list-row ${col?.is_done ? 'done' : ''}" data-list-task="${t.id}" tabindex="0">
+        <input type="checkbox" class="task-check" data-complete="${t.id}" data-destination="${destination?.id || ''}"
+          aria-label="${action}: ${escapeHtml(t.title)}" title="${destination ? escapeHtml(destination.name) : 'Нет подходящей колонки'}"
+          ${col?.is_done ? 'checked' : ''} ${!destination || t.archived ? 'disabled' : ''} />
         <span class="list-row-title">${escapeHtml(t.title)}</span>
         ${tags}
         ${priorityIcon(t.priority, false)}
         ${t.subtask_total > 0 ? `<span class="subtask-pill">${t.subtask_done}/${t.subtask_total}</span>` : ''}
+        ${t.attachment_count > 0 ? `<span class="attach-pill" title="Файлов и папок: ${t.attachment_count}">${ICON_CLIP}${t.attachment_count}</span>` : ''}
+        <span class="card-key-group">${spaceBadge(t.space_color, t.space_name)}<span class="card-key">${escapeHtml(t.key)}</span></span>
         <span class="card-age" title="Создана ${createdStr} · В колонке: ${age.longLabel}">
           <span class="desktop-only">${createdStr}</span>
           <span class="age-pill ${age.cls}">${age.shortLabel}</span>
@@ -824,12 +1074,64 @@ pub const APP_JS: &str = r##"(() => {
   }
 
   // Task Detail Drawer
+  function renderDescriptionPreview(text) {
+    const view = $('drawerDescView');
+    const raw = String(text || '');
+    if (!raw.trim()) {
+      view.classList.add('empty');
+      view.textContent = 'Добавить описание (поддерживается Markdown)…';
+      return;
+    }
+    view.classList.remove('empty');
+    view.innerHTML = renderMarkdown(raw, { interactiveCheckboxes: true });
+    view.querySelectorAll('input[data-md-cb-line]').forEach((cb) => {
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.onchange = async (e) => {
+        e.stopPropagation();
+        const d = state.activeTaskDetail;
+        if (!d) return;
+        const lineIdx = parseInt(cb.dataset.mdCbLine, 10);
+        const current = $('drawerDescription').value || d.description || '';
+        const next = toggleMarkdownCheckbox(current, lineIdx, cb.checked);
+        d.description = next;
+        $('drawerDescription').value = next;
+        renderDescriptionPreview(next);
+        await patchActiveTask({ description: next });
+      };
+    });
+  }
+
+  function setDescEditing(editing, focus = false) {
+    state.descEditing = Boolean(editing);
+    $('drawerDescBlock').classList.toggle('editing', state.descEditing);
+    $('toggleDescEditBtn').textContent = state.descEditing ? 'Готово' : 'Редактировать';
+    $('drawerDescHint').textContent = state.descEditing ? 'Markdown · ⌘Enter — готово' : 'Markdown';
+    if (state.descEditing) {
+      const ta = $('drawerDescription');
+      autoResizeTextarea(ta);
+      if (focus) {
+        ta.focus();
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
+      }
+    } else {
+      savePendingText();
+      renderDescriptionPreview($('drawerDescription').value);
+    }
+  }
+
   async function openTaskDrawer(taskId) {
     try {
+      savePendingText();
+      state.descEditing = false;
       state.activeTaskDetail = await api(`/api/tasks/${taskId}`);
       renderDrawer();
       $('backdrop').classList.add('open');
+      $('taskDrawer').inert = false;
+      $('taskDrawer').setAttribute('aria-hidden', 'false');
       $('taskDrawer').classList.add('open');
+      $('taskDrawer').querySelector('.drawer-body').scrollTop = 0;
+      $('drawerCloseBtn').focus({ preventScroll: true });
     } catch (err) {
       toast('Ошибка: ' + err.message);
     }
@@ -837,16 +1139,25 @@ pub const APP_JS: &str = r##"(() => {
 
   async function refreshOpenDrawer(taskId) {
     try {
-      state.activeTaskDetail = await api(`/api/tasks/${taskId}`);
+      const detail = await api(`/api/tasks/${taskId}`);
+      if (state.activeTaskDetail?.id !== taskId) return;
+      state.activeTaskDetail = detail;
       const activeEl = document.activeElement;
-      if (!activeEl || !$('taskDrawer').contains(activeEl)) renderDrawer();
-      else renderDrawerListsOnly();
+      if (activeEl === $('drawerTitle') || activeEl === $('drawerDescription') || state.descEditing) renderDrawerListsOnly();
+      else renderDrawer();
     } catch (_) {}
   }
 
   function closeTaskDrawer() {
     closePopover();
+    savePendingText();
+    if ($('taskDrawer').contains(document.activeElement)) document.activeElement.blur();
+    state.descEditing = false;
     state.activeTaskDetail = null;
+    $('taskDrawer').classList.remove('file-drag-over');
+    $('drawerAttachmentsGroup').classList.remove('drag-active');
+    $('taskDrawer').inert = true;
+    $('taskDrawer').setAttribute('aria-hidden', 'true');
     $('taskDrawer').classList.remove('open');
     $('backdrop').classList.remove('open');
   }
@@ -865,17 +1176,32 @@ pub const APP_JS: &str = r##"(() => {
     $('drawerKeyBadge').innerHTML = spaceBadge(sp?.color || '#38B26E', sp?.name || '');
     $('drawerKey').textContent = d.key;
     $('drawerSaveState').textContent = '';
-    $('drawerTitle').value = d.title;
-    $('drawerDescription').value = d.description || '';
-    autoResizeTextarea($('drawerDescription'));
+    $('drawerDescBlock').classList.toggle('editing', state.descEditing);
+    $('toggleDescEditBtn').textContent = state.descEditing ? 'Готово' : 'Редактировать';
+    $('drawerDescHint').textContent = state.descEditing ? 'Markdown · ⌘Enter — готово' : 'Markdown';
+    if (!state.saveTimer) {
+      $('drawerTitle').value = d.title;
+      autoResizeTextarea($('drawerTitle'));
+      $('drawerDescription').value = d.description || '';
+      autoResizeTextarea($('drawerDescription'));
+      renderDescriptionPreview(d.description || '');
+    }
 
     $('drawerTiming').textContent = `Создана ${createdStr} · В колонке «${col?.name || ''}»: ${age.longLabel}`;
 
     $('drawerProps').innerHTML = `
-      <button type="button" class="prop-pill filled" id="dStatusPill">${statusIcon(col, 15)}<span>${escapeHtml(col?.name || '')}</span></button>
-      <button type="button" class="prop-pill ${d.priority ? 'filled' : ''}" id="dPrioPill">${priorityIcon(d.priority || 0, true)}<span>${prioObj.label}</span></button>
-      <button type="button" class="prop-pill filled" id="dSpacePill">${iconT3AreaCube(sp?.color || '#38B26E', 15)}<span>${escapeHtml(sp?.name || '')}</span></button>
-      <button type="button" class="prop-pill ${hasLabels ? 'filled' : ''}" id="dTagsPill">${ICON_TAG}<span>${hasLabels ? escapeHtml(d.labels.join(', ')) : 'Теги'}</span></button>
+      <button type="button" class="prop-pill group-row" id="dStatusPill">Статус
+        <span class="prop-value">${statusIcon(col, 16)}${escapeHtml(col?.name || '')}</span>
+      </button>
+      <button type="button" class="prop-pill group-row" id="dPrioPill">Приоритет
+        <span class="prop-value">${priorityIcon(d.priority)}${prioObj.label}</span>
+      </button>
+      <button type="button" class="prop-pill group-row" id="dSpacePill">Пространство
+        <span class="prop-value">${iconT3AreaCube(sp?.color, 16)}${escapeHtml(sp?.name || '')}</span>
+      </button>
+      <button type="button" class="prop-pill group-row" id="dTagsPill">Теги
+        <span class="prop-value">${hasLabels ? d.labels.map(renderTag).join('') : 'Добавить'}</span>
+      </button>
     `;
 
     $('dStatusPill').onclick = (e) => openStatusPicker(e.currentTarget, d.status_id, (id) => patchActiveTask({ status: id }));
@@ -889,16 +1215,105 @@ pub const APP_JS: &str = r##"(() => {
   function renderDrawerListsOnly() {
     const d = state.activeTaskDetail;
     if (!d) return;
+
+    // Local files & folders attachments
+    const atts = d.attachments || [];
+    $('pickAttachmentBtn').hidden = !state.localDesktop;
+    $('drawerAttachmentCount').textContent = atts.length ? String(atts.length) : '';
+    $('drawerAttachments').innerHTML = atts
+      .map((att) => {
+        const isDir = att.kind === 'dir';
+        const iconCls = !att.exists ? 'missing' : (isDir ? 'dir' : 'file');
+        let meta = '';
+        if (!att.exists) {
+          meta = `<span class="att-meta-pill missing">не найден</span>`;
+        } else if (isDir && att.item_count != null) {
+          meta = `<span class="att-meta-pill">${att.item_count} эл.</span>`;
+        } else if (!isDir && att.size_bytes != null) {
+          meta = `<span class="att-meta-pill">${formatBytes(att.size_bytes)}</span>`;
+        }
+        return `
+          <div class="group-row attachment-row ${att.exists ? '' : 'missing'}">
+            <span class="att-icon ${iconCls}">${isDir ? ICON_FOLDER : ICON_FILE}</span>
+            <div class="att-main" data-att-open="${att.id}" data-att-path="${escapeHtml(att.path)}" title="${escapeHtml(att.path)}">
+              <div class="att-title-line">
+                <span class="att-name">${escapeHtml(att.name)}</span>
+                ${meta}
+              </div>
+              <div class="att-path">${escapeHtml(att.display_path)}</div>
+              ${att.note ? `<div class="att-note">${escapeHtml(att.note)}</div>` : ''}
+            </div>
+            <div class="att-actions">
+              ${state.localDesktop ? `<button type="button" class="btn-icon" data-att-reveal="${att.id}" title="Показать в Finder">${ICON_FINDER}</button>` : ''}
+              <button type="button" class="btn-icon" data-att-copy="${escapeHtml(att.path)}" title="Копировать путь">${ICON_COPY}</button>
+              <button type="button" class="btn-icon att-del" data-att-del="${att.id}" title="Открепить от задачи">✕</button>
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    $('drawerAttachments').querySelectorAll('[data-att-open]').forEach((el) => {
+      el.onclick = async () => {
+        if (state.localDesktop) {
+          try {
+            await api(`/api/attachments/${el.dataset.attOpen}/open`, { method: 'POST', body: JSON.stringify({ reveal: false }) });
+          } catch (err) {
+            toast(err.message);
+          }
+        } else {
+          try {
+            await navigator.clipboard.writeText(el.dataset.attPath || '');
+            toast('Путь скопирован');
+          } catch (_) {
+            toast(el.dataset.attPath || '');
+          }
+        }
+      };
+    });
+    $('drawerAttachments').querySelectorAll('[data-att-reveal]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          await api(`/api/attachments/${btn.dataset.attReveal}/open`, { method: 'POST', body: JSON.stringify({ reveal: true }) });
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    });
+    $('drawerAttachments').querySelectorAll('[data-att-copy]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(btn.dataset.attCopy || '');
+          toast('Путь скопирован');
+        } catch (_) {
+          toast('Не удалось скопировать путь');
+        }
+      };
+    });
+    $('drawerAttachments').querySelectorAll('[data-att-del]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          await api(`/api/attachments/${btn.dataset.attDel}`, { method: 'DELETE' });
+          await refreshAndReload();
+          toast('Откреплено');
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    });
+
     const sts = d.subtasks || [];
     $('drawerSubtaskProgress').textContent = sts.length ? `${sts.filter((s) => s.done).length}/${sts.length}` : '';
 
     $('drawerSubtasks').innerHTML = sts
       .map(
         (st) => `
-      <div class="subtask-row ${st.done ? 'done' : ''}">
-        <input type="checkbox" ${st.done ? 'checked' : ''} data-toggle-st="${st.id}" />
-        <span style="flex:1;font-size:14.5px">${escapeHtml(st.title)}</span>
-        <button type="button" class="btn-icon del-st" data-del-st="${st.id}" style="width:26px;height:26px;font-size:12px">✕</button>
+      <div class="group-row subtask-row ${st.done ? 'done' : ''}">
+        <input type="checkbox" class="task-check" aria-label="${escapeHtml(st.title)}" ${st.done ? 'checked' : ''} data-toggle-st="${st.id}" />
+        <span>${escapeHtml(st.title)}</span>
+        <button type="button" class="btn-icon del-st" data-del-st="${st.id}" title="Удалить подзадачу">✕</button>
       </div>`
       )
       .join('');
@@ -920,49 +1335,87 @@ pub const APP_JS: &str = r##"(() => {
     $('drawerComments').innerHTML = cms
       .map((c) => {
         if (c.kind === 'activity') {
-          return `<div class="comment-item activity"><span>${escapeHtml(c.body)}</span><span>${formatRelativeTime(c.created_at)}</span></div>`;
+          return `<div class="group-row comment-item activity"><span>${escapeHtml(c.body)}</span><span>${formatRelativeTime(c.created_at)}</span></div>`;
         }
         return `
-          <div class="comment-item">
+          <div class="group-row comment-item">
             <div class="comment-meta"><span>${escapeHtml(c.author)}</span><span>${formatRelativeTime(c.created_at)}</span></div>
-            <div class="comment-body">${escapeHtml(c.body)}</div>
+            <div class="comment-body md-content">${renderMarkdown(c.body)}</div>
           </div>`;
       })
       .join('');
   }
 
+  async function openNativePathPicker() {
+    const res = await api('/api/system/pick-paths', { method: 'POST', body: '{}' });
+    return Array.isArray(res?.paths) ? res.paths : [];
+  }
+
+  async function attachPathsToActiveTask(paths) {
+    const taskId = state.activeTaskDetail?.id;
+    if (!taskId || !Array.isArray(paths) || !paths.length) return;
+    let added = 0;
+    let lastError = null;
+    for (const path of paths) {
+      const clean = String(path || '').trim();
+      if (!clean) continue;
+      try {
+        await api(`/api/tasks/${taskId}/attachments`, {
+          method: 'POST',
+          body: JSON.stringify({ path: clean }),
+        });
+        added++;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (added > 0) {
+      await refreshAndReload();
+      toast(added === 1 ? 'Прикреплено к задаче' : `Прикреплено: ${added}`);
+    } else if (lastError) {
+      toast('Ошибка: ' + lastError.message);
+    }
+  }
+
   async function refreshAndReload() {
     if (!state.activeTaskDetail) return;
-    state.activeTaskDetail = await api(`/api/tasks/${state.activeTaskDetail.id}`);
-    renderDrawer();
+    await refreshOpenDrawer(state.activeTaskDetail.id);
     await loadBootstrap();
   }
 
   async function patchActiveTask(patch) {
-    if (!state.activeTaskDetail) return;
+    const taskId = state.activeTaskDetail?.id;
+    if (!taskId) return;
     $('drawerSaveState').textContent = 'Сохранение…';
     try {
-      state.activeTaskDetail = await api(`/api/tasks/${state.activeTaskDetail.id}`, {
+      const detail = await api(`/api/tasks/${taskId}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
-      renderDrawer();
+      if (state.activeTaskDetail?.id === taskId) {
+        state.activeTaskDetail = detail;
+        renderDrawer();
+      }
       await loadBootstrap();
-      $('drawerSaveState').textContent = '';
     } catch (err) {
-      $('drawerSaveState').textContent = 'Ошибка';
+      if (state.activeTaskDetail?.id === taskId) $('drawerSaveState').textContent = 'Ошибка';
       toast(err.message);
     }
   }
 
+  function savePendingText() {
+    if (!state.saveTimer) return;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    patchActiveTask({
+      title: $('drawerTitle').value,
+      description: $('drawerDescription').value,
+    });
+  }
+
   function scheduleTextSave() {
     clearTimeout(state.saveTimer);
-    state.saveTimer = setTimeout(() => {
-      patchActiveTask({
-        title: $('drawerTitle').value,
-        description: $('drawerDescription').value,
-      });
-    }, 450);
+    state.saveTimer = setTimeout(savePendingText, 450);
   }
 
   // Create Composer
@@ -977,13 +1430,60 @@ pub const APP_JS: &str = r##"(() => {
       statusId: defaultStatusId,
       priority: 0,
       labels: [],
+      attachments: [],
     };
     $('createTitle').value = '';
     $('createDesc').value = '';
     autoResizeTextarea($('createDesc'));
+    renderCreateAttachments();
     renderCreatePills();
     $('createModal').classList.add('open');
     setTimeout(() => $('createTitle').focus(), 20);
+  }
+
+  function pathBasename(p) {
+    const trimmed = String(p || '').replace(/\/+$/, '');
+    if (!trimmed) return '/';
+    const idx = trimmed.lastIndexOf('/');
+    return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  }
+
+  function renderCreateAttachments() {
+    const list = state.createDraft.attachments || [];
+    $('createAttachments').innerHTML = list
+      .map(
+        (p, idx) => `
+      <span class="create-att-chip" title="${escapeHtml(p)}">
+        ${ICON_CLIP}
+        <span>${escapeHtml(pathBasename(p))}</span>
+        <button type="button" data-rm-create-att="${idx}" aria-label="Убрать">✕</button>
+      </span>`
+      )
+      .join('');
+    $('createAttachments').querySelectorAll('[data-rm-create-att]').forEach((btn) => {
+      btn.onclick = () => {
+        const idx = parseInt(btn.dataset.rmCreateAtt, 10);
+        state.createDraft.attachments.splice(idx, 1);
+        renderCreateAttachments();
+        renderCreatePills();
+      };
+    });
+  }
+
+  function addDraftAttachments(paths) {
+    const dr = state.createDraft;
+    if (!Array.isArray(dr.attachments)) dr.attachments = [];
+    let added = 0;
+    for (const p of paths || []) {
+      const clean = String(p || '').trim();
+      if (clean && !dr.attachments.includes(clean)) {
+        dr.attachments.push(clean);
+        added++;
+      }
+    }
+    renderCreateAttachments();
+    renderCreatePills();
+    return added;
   }
 
   function renderCreatePills() {
@@ -991,6 +1491,7 @@ pub const APP_JS: &str = r##"(() => {
     const sp = state.spaces.find((s) => s.id === dr.spaceId) || state.spaces[0];
     const col = state.columns.find((c) => c.id === dr.statusId) || state.columns[0];
     const prioObj = PRIORITIES.find((p) => p.value === dr.priority) || PRIORITIES[0];
+    const attCount = (dr.attachments || []).length;
 
     const spPill = $('createSpacePill');
     spPill.innerHTML = `${iconT3AreaCube(sp?.color || '#38B26E', 16)}<span style="font-weight:600;color:var(--text-primary)">${escapeHtml(sp?.name || 'Пространство')}</span>`;
@@ -1000,11 +1501,26 @@ pub const APP_JS: &str = r##"(() => {
       <button type="button" class="prop-pill filled" id="cStatusPill">${statusIcon(col, 15)}<span>${escapeHtml(col?.name || '')}</span></button>
       <button type="button" class="prop-pill ${dr.priority ? 'filled' : ''}" id="cPrioPill">${priorityIcon(dr.priority, true)}<span>${dr.priority ? prioObj.label : 'Приоритет'}</span></button>
       <button type="button" class="prop-pill ${dr.labels.length ? 'filled' : ''}" id="cTagsPill">${ICON_TAG}<span>${dr.labels.length ? escapeHtml(dr.labels.join(', ')) : 'Теги'}</span></button>
+      ${state.localDesktop ? `<button type="button" class="prop-pill ${attCount ? 'filled' : ''}" id="cAttachPill">${ICON_CLIP}<span>${attCount ? `Файлы (${attCount})` : 'Файл / папка'}</span></button>` : ''}
     `;
 
     $('cStatusPill').onclick = (e) => openStatusPicker(e.currentTarget, dr.statusId, (id) => { dr.statusId = id; renderCreatePills(); });
     $('cPrioPill').onclick = (e) => openPriorityPicker(e.currentTarget, dr.priority, (p) => { dr.priority = p; renderCreatePills(); });
     $('cTagsPill').onclick = (e) => openTagsPicker(e.currentTarget, dr.labels, (lbls) => { dr.labels = lbls; renderCreatePills(); });
+    const cAttach = $('cAttachPill');
+    if (cAttach) {
+      cAttach.onclick = async () => {
+        cAttach.disabled = true;
+        try {
+          const paths = await openNativePathPicker();
+          addDraftAttachments(paths);
+        } catch (err) {
+          toast('Ошибка: ' + err.message);
+        } finally {
+          cAttach.disabled = false;
+        }
+      };
+    }
   }
 
   // Command Palette
@@ -1096,6 +1612,16 @@ pub const APP_JS: &str = r##"(() => {
     $('copyJsonMcpBtn').onclick = () => { navigator.clipboard.writeText(jsonCfg); toast('JSON конфиг скопирован'); };
 
     renderColumnsManager();
+    $('settingsSpaces').innerHTML = state.spaces.map((space) => `
+      <button type="button" class="group-row" data-space="${space.id}">
+        ${iconT3AreaCube(space.color, 17)}<span>${escapeHtml(space.name)}</span><span class="mono">${escapeHtml(space.key)}</span>
+      </button>`).join('');
+    $('settingsSpaces').querySelectorAll('[data-space]').forEach((button) => {
+      button.onclick = () => {
+        $('settingsModal').classList.remove('open');
+        selectNav(`space:${button.dataset.space}`);
+      };
+    });
     $('settingsModal').classList.add('open');
   }
 
@@ -1103,13 +1629,13 @@ pub const APP_JS: &str = r##"(() => {
     $('columnsManagerList').innerHTML = state.columns
       .map(
         (col) => `
-      <div style="display:flex;align-items:center;gap:10px">
+      <div class="group-row column-setting">
         ${statusIcon(col, 16)}
-        <input class="field-input" style="flex:1" value="${escapeHtml(col.name)}" data-col-rename="${col.id}" />
-        <label style="font-size:13.5px;color:var(--text-secondary);display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer">
-          <input type="checkbox" ${col.is_done ? 'checked' : ''} data-col-done="${col.id}" style="accent-color:var(--accent);width:15px;height:15px" /> Готово
+        <input class="ghost-input" aria-label="Название колонки" value="${escapeHtml(col.name)}" data-col-rename="${col.id}" />
+        <label>Готово
+          <input type="checkbox" role="switch" class="switch" aria-label="Завершать задачи в колонке «${escapeHtml(col.name)}»" ${col.is_done ? 'checked' : ''} data-col-done="${col.id}" />
         </label>
-        <button type="button" class="btn-icon" data-col-del="${col.id}">✕</button>
+        <button type="button" class="btn-icon" title="Удалить колонку" data-col-del="${col.id}">✕</button>
       </div>`
       )
       .join('');
@@ -1194,7 +1720,12 @@ pub const APP_JS: &str = r##"(() => {
   $('cmdTriggerBtn').onclick = openCmdPalette;
   $('newTaskBtn').onclick = () => openCreateModal();
   $('mobileFab').onclick = () => openCreateModal(state.columns.find((c) => c.slug === state.mobileColSlug)?.id);
+  $('settingsAddSpaceBtn').onclick = () => {
+    $('settingsModal').classList.remove('open');
+    $('addSpaceBtn').click();
+  };
   $('addSpaceBtn').onclick = () => {
+    closeMobileSidebar();
     $('spaceNameInput').value = '';
     $('spaceKeyInput').value = '';
     $('spaceModal').classList.add('open');
@@ -1221,6 +1752,8 @@ pub const APP_JS: &str = r##"(() => {
         closePopover();
         if (!confirm(`Удалить ${d.key}?`)) return;
         await api(`/api/tasks/${d.id}`, { method: 'DELETE' });
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
         closeTaskDrawer();
         await loadBootstrap();
         toast('Удалено');
@@ -1242,9 +1775,96 @@ pub const APP_JS: &str = r##"(() => {
     };
   });
 
-  $('drawerTitle').oninput = scheduleTextSave;
+  $('drawerTitle').oninput = (e) => { autoResizeTextarea(e.target); scheduleTextSave(); };
+  window.addEventListener('resize', () => {
+    if (!state.activeTaskDetail) return;
+    autoResizeTextarea($('drawerTitle'));
+    autoResizeTextarea($('drawerDescription'));
+  });
+  $('drawerTitle').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); setDescEditing(true, true); }
+  };
+  $('drawerDescView').onclick = (e) => {
+    if (e.target.closest('a, input, button, label')) return;
+    const sel = window.getSelection();
+    if (sel && sel.toString().length > 0) return;
+    setDescEditing(true, true);
+  };
+  $('drawerDescView').onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      setDescEditing(true, true);
+    }
+  };
+  $('toggleDescEditBtn').onmousedown = (e) => e.preventDefault();
+  $('toggleDescEditBtn').onclick = () => setDescEditing(!state.descEditing, !state.descEditing);
   $('drawerDescription').oninput = (e) => { autoResizeTextarea(e.target); scheduleTextSave(); };
+  $('drawerDescription').onkeydown = (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      setDescEditing(false);
+    }
+  };
+  $('drawerDescription').onblur = () => {
+    if (state.descEditing) setDescEditing(false);
+  };
   $('createDesc').oninput = (e) => autoResizeTextarea(e.target);
+
+  $('pickAttachmentBtn').onclick = async () => {
+    if (!state.activeTaskDetail) return;
+    const btn = $('pickAttachmentBtn');
+    btn.disabled = true;
+    try {
+      const paths = await openNativePathPicker();
+      await attachPathsToActiveTask(paths);
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('addAttachmentForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const raw = $('newAttachmentPath').value.trim();
+    if (!raw || !state.activeTaskDetail) return;
+    try {
+      await api(`/api/tasks/${state.activeTaskDetail.id}/attachments`, {
+        method: 'POST',
+        body: JSON.stringify({ path: raw }),
+      });
+      $('newAttachmentPath').value = '';
+      await refreshAndReload();
+      toast('Прикреплено к задаче');
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    }
+  };
+
+  window.__trkSetFileDrag = (active) => {
+    const on = Boolean(active);
+    const drawerOpen = Boolean(state.activeTaskDetail && $('taskDrawer').classList.contains('open'));
+    $('taskDrawer').classList.toggle('file-drag-over', on && drawerOpen);
+    $('drawerAttachmentsGroup').classList.toggle('drag-active', on && drawerOpen);
+  };
+
+  window.__trkOnFileDrop = async (paths) => {
+    $('taskDrawer').classList.remove('file-drag-over');
+    $('drawerAttachmentsGroup').classList.remove('drag-active');
+    if (!Array.isArray(paths) || !paths.length) return;
+    if ($('createModal').classList.contains('open')) {
+      const added = addDraftAttachments(paths);
+      if (added > 0) toast(added === 1 ? 'Добавлено к новой задаче' : `Добавлено: ${added}`);
+      return;
+    }
+    if (state.activeTaskDetail && $('taskDrawer').classList.contains('open')) {
+      await attachPathsToActiveTask(paths);
+      return;
+    }
+    openCreateModal();
+    const added = addDraftAttachments(paths);
+    if (added > 0) toast(added === 1 ? 'Файл добавлен к новой задаче' : `Файлов добавлено: ${added}`);
+  };
 
   $('addSubtaskForm').onsubmit = async (e) => {
     e.preventDefault();
@@ -1269,6 +1889,7 @@ pub const APP_JS: &str = r##"(() => {
     const title = $('createTitle').value.trim();
     if (!title) return;
     const dr = state.createDraft;
+    const attachments = (dr.attachments || []).map((path) => ({ path }));
     try {
       await api('/api/tasks', {
         method: 'POST',
@@ -1280,12 +1901,16 @@ pub const APP_JS: &str = r##"(() => {
           priority: dr.priority,
           due_date: null,
           labels: dr.labels,
+          attachments: attachments.length ? attachments : undefined,
         }),
       });
       await loadBootstrap();
       if ($('createMoreToggle').checked) {
         $('createTitle').value = '';
         $('createDesc').value = '';
+        dr.attachments = [];
+        renderCreateAttachments();
+        renderCreatePills();
         autoResizeTextarea($('createDesc'));
         $('createTitle').focus();
         toast('Задача добавлена');
@@ -1345,7 +1970,9 @@ pub const APP_JS: &str = r##"(() => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmdPalette(); return; }
     if (e.key === 'Escape') {
       if ($('popover').classList.contains('open')) { closePopover(); return; }
-      document.querySelectorAll('.modal-overlay.open').forEach((m) => m.classList.remove('open'));
+      const openModals = document.querySelectorAll('.modal-overlay.open');
+      if (openModals.length) { openModals.forEach((m) => m.classList.remove('open')); return; }
+      if (state.descEditing && state.activeTaskDetail) { setDescEditing(false); return; }
       closeTaskDrawer();
       closeMobileSidebar();
       return;
@@ -1354,7 +1981,7 @@ pub const APP_JS: &str = r##"(() => {
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (document.querySelector('.modal-overlay.open')) return;
 
-    if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); openCreateModal(); }
+    if (['c', 'n'].includes(e.key.toLowerCase()) && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); openCreateModal(); }
     else if (e.key === '/') { e.preventDefault(); $('boardSearchInput').focus(); }
     else if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey) { state.viewMode = 'board'; localStorage.setItem('trk_view', 'board'); renderAll(); }
     else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey) { state.viewMode = 'list'; localStorage.setItem('trk_view', 'list'); renderAll(); }

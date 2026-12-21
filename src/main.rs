@@ -241,6 +241,7 @@ fn run_serve(
             db,
             events: events_tx,
             auth_token: token,
+            local_desktop: false,
         };
 
         let app = build_router(state);

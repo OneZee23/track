@@ -7,10 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::models::{
-    BoardSummary, BootstrapPayload, Column, ColumnCount, Comment, CreateColumnInput,
-    CreateCommentInput, CreateSpaceInput, CreateSubtaskInput, CreateTaskInput, MoveTaskInput,
-    Space, Subtask, Task, TaskDetail, TaskFilter, UpdateColumnInput, UpdateSubtaskInput,
-    UpdateTaskInput,
+    Attachment, BoardSummary, BootstrapPayload, Column, ColumnCount, Comment,
+    CreateAttachmentInput, CreateColumnInput, CreateCommentInput, CreateSpaceInput,
+    CreateSubtaskInput, CreateTaskInput, MoveTaskInput, Space, Subtask, Task, TaskDetail,
+    TaskFilter, UpdateColumnInput, UpdateSubtaskInput, UpdateTaskInput,
 };
 
 #[derive(Clone)]
@@ -107,6 +107,18 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_comments_task ON comments(task_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'file',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id, created_at);
             "#,
         )?;
 
@@ -193,6 +205,7 @@ impl Database {
                         "Скопировать конфиг для своего агента".into(),
                         "Попросить агента создать первую задачу на доске".into(),
                     ]),
+                    attachments: None,
                     source: Some("system".into()),
                 },
             )?;
@@ -212,6 +225,7 @@ impl Database {
                     due_date: None,
                     estimate: None,
                     subtasks: None,
+                    attachments: None,
                     source: Some("system".into()),
                 },
             )?;
@@ -224,6 +238,7 @@ impl Database {
     pub fn bootstrap(
         &self,
         auth_enabled: bool,
+        local_desktop: bool,
         include_archived: bool,
     ) -> Result<BootstrapPayload> {
         let spaces = self.list_spaces()?;
@@ -239,6 +254,7 @@ impl Database {
             tasks,
             labels,
             auth_enabled,
+            local_desktop,
         })
     }
 
@@ -549,10 +565,11 @@ impl Database {
             subtask_total: row.get(17)?,
             subtask_done: row.get(18)?,
             comment_count: row.get(19)?,
-            created_at: row.get(20)?,
-            updated_at: row.get(21)?,
-            status_changed_at: row.get(22)?,
-            completed_at: row.get(23)?,
+            attachment_count: row.get(20)?,
+            created_at: row.get(21)?,
+            updated_at: row.get(22)?,
+            status_changed_at: row.get(23)?,
+            completed_at: row.get(24)?,
         })
     }
 
@@ -564,6 +581,7 @@ impl Database {
             (SELECT COUNT(*) FROM subtasks st WHERE st.task_id = t.id) AS subtask_total,
             (SELECT COUNT(*) FROM subtasks st WHERE st.task_id = t.id AND st.done = 1) AS subtask_done,
             (SELECT COUNT(*) FROM comments cm WHERE cm.task_id = t.id AND cm.kind = 'comment') AS comment_count,
+            (SELECT COUNT(*) FROM attachments att WHERE att.task_id = t.id) AS attachment_count,
             t.created_at, t.updated_at, t.status_changed_at, t.completed_at
         FROM tasks t
         JOIN spaces s ON s.id = t.space_id
@@ -680,10 +698,28 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        let mut att_stmt = conn.prepare(
+            "SELECT id, task_id, path, name, kind, note, created_at FROM attachments WHERE task_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let attachments = att_stmt
+            .query_map(params![task.id], |row| {
+                Ok(Self::build_attachment(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
         Ok(TaskDetail {
             task,
             subtasks,
             comments,
+            attachments,
         })
     }
 
@@ -771,6 +807,12 @@ impl Database {
                         params![Uuid::new_v4().to_string(), task_id, trimmed, idx as i64, now],
                     )?;
                 }
+            }
+        }
+
+        if let Some(attachments) = input.attachments {
+            for att in attachments {
+                Self::insert_attachment_in_conn(conn, &task_id, att, &now)?;
             }
         }
 
@@ -1126,6 +1168,271 @@ impl Database {
         })
     }
 
+    fn percent_decode_path(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+    }
+
+    fn normalize_attachment_path(raw: &str) -> Result<(String, bool)> {
+        let mut s = raw.trim().to_string();
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            s = s[1..s.len() - 1].trim().to_string();
+        }
+        if let Some(rest) = s
+            .strip_prefix("file://localhost")
+            .or_else(|| s.strip_prefix("file://"))
+        {
+            s = Self::percent_decode_path(rest);
+        }
+        if s.is_empty() || s.contains('\0') {
+            return Err(anyhow!("Путь к файлу или папке не может быть пустым"));
+        }
+        let had_trailing_slash = s.len() > 1 && s.ends_with('/');
+        if s == "~" {
+            if let Ok(home) = std::env::var("HOME") {
+                s = home;
+            }
+        } else if let Some(rest) = s.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                let home_trimmed = home.trim_end_matches('/');
+                s = format!("{}/{}", home_trimmed, rest);
+            }
+        }
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Ok((s, had_trailing_slash))
+    }
+
+    fn format_display_path(path: &str) -> String {
+        if let Ok(home) = std::env::var("HOME") {
+            let home_trimmed = home.trim_end_matches('/');
+            if !home_trimmed.is_empty() {
+                if path == home_trimmed {
+                    return "~".to_string();
+                }
+                if let Some(rest) = path.strip_prefix(home_trimmed) {
+                    if rest.starts_with('/') {
+                        return format!("~{}", rest);
+                    }
+                }
+            }
+        }
+        path.to_string()
+    }
+
+    fn build_attachment(
+        id: String,
+        task_id: String,
+        path: String,
+        name: String,
+        stored_kind: String,
+        note: String,
+        created_at: String,
+    ) -> Attachment {
+        let p = Path::new(&path);
+        let (exists, kind, size_bytes, item_count) = match std::fs::metadata(p) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    let count = std::fs::read_dir(p)
+                        .ok()
+                        .map(|rd| rd.take(1000).filter_map(|e| e.ok()).count());
+                    (true, "dir".to_string(), None, count)
+                } else {
+                    (true, "file".to_string(), Some(meta.len()), None)
+                }
+            }
+            Err(_) => (false, stored_kind, None, None),
+        };
+        let display_path = Self::format_display_path(&path);
+        Attachment {
+            id,
+            task_id,
+            path,
+            display_path,
+            name,
+            kind,
+            note,
+            exists,
+            size_bytes,
+            item_count,
+            created_at,
+        }
+    }
+
+    fn insert_attachment_in_conn(
+        conn: &Connection,
+        task_id: &str,
+        input: CreateAttachmentInput,
+        now: &str,
+    ) -> Result<Attachment> {
+        let (path, had_trailing_slash) = Self::normalize_attachment_path(&input.path)?;
+        let meta = std::fs::metadata(&path).ok();
+        let kind = match &meta {
+            Some(m) if m.is_dir() => "dir".to_string(),
+            Some(_) => "file".to_string(),
+            None if had_trailing_slash => "dir".to_string(),
+            None => "file".to_string(),
+        };
+        let default_name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&path)
+            .to_string();
+        let name = input
+            .name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_name);
+        let note = input.note.map(|s| s.trim().to_string()).unwrap_or_default();
+
+        // Deduplicate by (task_id, path): update metadata if already attached
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, created_at FROM attachments WHERE task_id = ?1 AND path = ?2 LIMIT 1",
+                params![task_id, path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let (id, created_at) = if let Some((existing_id, existing_created)) = existing {
+            conn.execute(
+                "UPDATE attachments SET name = ?1, kind = ?2, note = CASE WHEN ?3 != '' THEN ?3 ELSE note END WHERE id = ?4",
+                params![name, kind, note, existing_id],
+            )?;
+            let final_note: String = conn.query_row(
+                "SELECT note FROM attachments WHERE id = ?1",
+                params![existing_id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+                params![now, task_id],
+            )?;
+            return Ok(Self::build_attachment(
+                existing_id,
+                task_id.to_string(),
+                path,
+                name,
+                kind,
+                final_note,
+                existing_created,
+            ));
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO attachments (id, task_id, path, name, kind, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new_id, task_id, path, name, kind, note, now],
+            )?;
+            (new_id, now.to_string())
+        };
+
+        conn.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+
+        Ok(Self::build_attachment(
+            id,
+            task_id.to_string(),
+            path,
+            name,
+            kind,
+            note,
+            created_at,
+        ))
+    }
+
+    pub fn add_attachment(
+        &self,
+        id_or_key: &str,
+        input: CreateAttachmentInput,
+    ) -> Result<Attachment> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task_id: String = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE id = ?1 OR UPPER(key) = UPPER(?1) LIMIT 1",
+                params![id_or_key.trim()],
+                |r| r.get(0),
+            )
+            .context("Задача не найдена")?;
+        let att = Self::insert_attachment_in_conn(&tx, &task_id, input, &now)?;
+        tx.commit()?;
+        Ok(att)
+    }
+
+    pub fn get_attachment(&self, attachment_id: &str) -> Result<Attachment> {
+        let conn = self.conn.lock().unwrap();
+        let att = conn
+            .query_row(
+                "SELECT id, task_id, path, name, kind, note, created_at FROM attachments WHERE id = ?1 LIMIT 1",
+                params![attachment_id.trim()],
+                |row| {
+                    Ok(Self::build_attachment(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .context("Вложение не найдено")?;
+        Ok(att)
+    }
+
+    pub fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task_id: Option<String> = tx
+            .query_row(
+                "SELECT task_id FROM attachments WHERE id = ?1",
+                params![attachment_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let affected = tx.execute(
+            "DELETE FROM attachments WHERE id = ?1",
+            params![attachment_id.trim()],
+        )?;
+        if affected == 0 {
+            return Err(anyhow!("Вложение не найдено"));
+        }
+        if let Some(tid) = task_id {
+            tx.execute(
+                "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+                params![now, tid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn archive_done_tasks(&self, older_than_days: i64) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let cutoff = (Utc::now() - Duration::days(older_than_days.max(0))).to_rfc3339();
@@ -1267,6 +1574,7 @@ mod tests {
                 due_date: None,
                 estimate: None,
                 subtasks: Some(vec!["Step 1".into(), "Step 2".into()]),
+                attachments: None,
                 source: Some("test".into()),
             })
             .unwrap();
@@ -1343,6 +1651,7 @@ mod tests {
                         due_date: None,
                         estimate: None,
                         subtasks: None,
+                        attachments: None,
                         source: Some("worker1".into()),
                     })
                     .unwrap()
@@ -1366,6 +1675,7 @@ mod tests {
                         due_date: None,
                         estimate: None,
                         subtasks: None,
+                        attachments: None,
                         source: Some("worker2".into()),
                     })
                     .unwrap()
@@ -1398,6 +1708,7 @@ mod tests {
                 due_date: None,
                 estimate: None,
                 subtasks: Some(vec!["Check CI".into()]),
+                attachments: None,
                 source: None,
             })
             .unwrap();
@@ -1466,5 +1777,84 @@ mod tests {
         // Cascade delete removes subtasks & comments too
         db.delete_task(&created.task.key).unwrap();
         assert!(db.get_task_detail(&created.task.key).is_err());
+    }
+
+    #[test]
+    fn attachments_support_files_folders_and_dedup() {
+        let tmp = TempDb::new();
+        let db = Database::open(&tmp.path).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("track-att-dir-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("menu plan.md");
+        std::fs::write(&file, "# Plan\n- Salad").unwrap();
+
+        let created = db
+            .create_task(CreateTaskInput {
+                space: Some("LIF".into()),
+                status: Some("backlog".into()),
+                title: "Task with context".into(),
+                description: None,
+                priority: None,
+                labels: None,
+                due_date: None,
+                estimate: None,
+                subtasks: None,
+                attachments: Some(vec![CreateAttachmentInput {
+                    path: format!("'{}'", dir.display()),
+                    name: None,
+                    note: Some("Project folder".into()),
+                }]),
+                source: None,
+            })
+            .unwrap();
+
+        assert_eq!(created.task.attachment_count, 1);
+        assert_eq!(created.attachments.len(), 1);
+        assert_eq!(created.attachments[0].kind, "dir");
+        assert!(created.attachments[0].exists);
+        assert_eq!(created.attachments[0].item_count, Some(1));
+
+        // Attach file via file:// URL with percent-encoded space
+        let file_uri = format!("file://{}", file.display().to_string().replace(' ', "%20"));
+        let added_file = db
+            .add_attachment(
+                &created.task.key,
+                CreateAttachmentInput {
+                    path: file_uri,
+                    name: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(added_file.kind, "file");
+        assert_eq!(added_file.name, "menu plan.md");
+        assert!(added_file.exists);
+        assert!(added_file.size_bytes.unwrap_or(0) > 0);
+
+        // Duplicate attach updates instead of duplicating
+        let dup = db
+            .add_attachment(
+                &created.task.key,
+                CreateAttachmentInput {
+                    path: file.display().to_string(),
+                    name: Some("NY Menu".into()),
+                    note: Some("Main doc".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(dup.id, added_file.id);
+        assert_eq!(dup.name, "NY Menu");
+        assert_eq!(dup.note, "Main doc");
+
+        let detail = db.get_task_detail(&created.task.key).unwrap();
+        assert_eq!(detail.task.attachment_count, 2);
+        assert_eq!(detail.attachments.len(), 2);
+
+        db.delete_attachment(&added_file.id).unwrap();
+        let after_del = db.get_task_detail(&created.task.key).unwrap();
+        assert_eq!(after_del.task.attachment_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

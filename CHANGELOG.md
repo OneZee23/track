@@ -1,17 +1,42 @@
 # Changelog
 
-All notable changes to **Track (Trk)** will be documented in this file.
+All notable changes to **Track (Trk)** are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Each release lists its date (`YYYY-MM-DD`) and highlights grouped by **Added**, **Changed**, and **Fixed**.
 
-## [0.3.0] - 2026-12-21
+---
+
+## [0.0.2] - 2026-12-21
 
 ### Added
-- Native macOS desktop application (`Track.app`) powered by `tao`, `wry`, and `muda` (zero Electron, zero Node.js, ~7 MB binary).
-- Original isometric warm-green checkmark brand icon (`assets/icon.svg`, `assets/icon-1024.png`, `assets/AppIcon.icns`).
-- Things 3-inspired calm dark and light themes with SF Pro typography and JetBrains Mono for keys, counters, badges, and time-in-column pills.
-- Built-in Model Context Protocol (MCP 2025-03-26) server over both `stdio` (`trk mcp`) and Streamable HTTP (`POST /mcp`) with 13 tools and 2 resources.
-- Atomic SQLite (`IMMEDIATE`) transactions for cross-process task key allocation and multi-step mutations between `Track.app` and `trk mcp`.
-- Security hardening: Origin validation middleware (no wildcard CORS), refusal of unauthenticated non-loopback binds without explicit opt-in, Bearer/cookie-only authentication (no `?token=` query params), 30-day `HttpOnly; SameSite=Lax` cookies with `Secure` under HTTPS proxies, and `405 Method Not Allowed` for `GET /mcp`.
-- Automated Rust unit & HTTP integration tests (`cargo test`), GitHub Actions CI/Release workflows, Docker image (`rust:1.92-slim-bookworm`), and Homebrew tap packaging (`OneZee23/homebrew-tap`).
-- Portable AI agent skill template in `examples/skills/track/SKILL.md`.
+- **Markdown in task descriptions & comments**: headings (`#`–`####`), bold, italic, strikethrough, lists, tables, blockquotes, inline/fenced code blocks, XSS-safe rendering, and clickable external links that open in the default macOS browser.
+- **Interactive Markdown checklists**: `- [ ]` / `- [x]` checkboxes inside task descriptions can be toggled directly in preview mode with instant persistence.
+- **Local files & folders attachments**: link local files and entire project folders to any task without copying bytes into SQLite, complete with live disk metadata (file size, folder item count, missing-path badge).
+- **Native macOS attachment workflows**:
+  - Native `NSOpenPanel` picker supporting both files and folders with multi-selection (`/api/system/pick-paths`, desktop-only).
+  - Native **Finder Drag & Drop** onto `Track.app` (attaches to the open task, adds to the Create Task modal, or opens a new task composer pre-populated with dropped items while preserving HTML5 Kanban card drag-and-drop).
+  - Manual path entry (`~/...`, `file://...`, quoted paths), click-to-open, **Reveal in Finder**, copy path, and safe detach (never deletes files on disk).
+- **MCP attachment tools**: `add_attachment` and `remove_attachment` tools (15 MCP tools total), plus `attachments` support in `create_task` and `get_task` so AI agents get direct local filesystem context.
+- **Keyboard shortcut `N`** alongside `C` to quickly create a task, plus horizontal column scroll buttons on narrower screens.
+
+### Changed
+- **Things 3 × Telegram macOS visual polish**:
+  - Seamless integrated macOS titlebar with traffic lights aligned inside the sidebar.
+  - Refined dark and light palettes, quieter columns, elevated cards, compact navigation, and grouped inset detail/settings sections.
+  - Refined app icon (`assets/icon.svg`, `assets/icon-1024.png`, `assets/AppIcon.icns`) with balanced macOS squircle padding and checkmark proportions.
+- **Release notes automation**: GitHub Release workflow now extracts the matching dated section from `CHANGELOG.md` automatically.
+
+### Fixed
+- Preserved in-progress edits when pressing `Escape` immediately after typing in the task drawer; `Escape` now cleanly exits Markdown description edit mode before closing the drawer.
+
+---
+
+## [0.0.1] - 2026-12-21
+
+### Added
+- Initial open-source release of **Track (Trk)** — native macOS desktop app (`Track.app`) powered by `tao`, `wry`, and `muda` (zero Electron, zero Node.js).
+- Things 3-inspired calm dark and light themes with SF Pro and JetBrains Mono typography, Board & List views, Focus view, Archive/Logbook, subtasks, comments, priorities, labels, and `⌘K` command palette.
+- Built-in Model Context Protocol (MCP `2025-03-26`) server over `stdio` (`trk mcp`) and Streamable HTTP (`POST /mcp`) with 13 core tools and 2 resources (`trk://board/summary`, `trk://board/tasks`).
+- Atomic SQLite (`IMMEDIATE`) transactions for cross-process task key allocation (`WRK-*`, `LIF-*`) and live SSE sync between `Track.app` and `trk mcp`.
+- Security hardening: `Origin` enforcement (no wildcard CORS), refusal of unauthenticated non-loopback binds without explicit opt-in, Bearer/cookie-only auth, `HttpOnly; SameSite=Lax` cookies with `Secure` under HTTPS proxies, and `405 Method Not Allowed` on `GET /mcp`.
+- Automated CI & Release GitHub Actions workflows, Linux headless build (`--no-default-features`), Docker image, Homebrew tap packaging (`OneZee23/homebrew-tap`), and portable AI agent skill template (`examples/skills/track/SKILL.md`).

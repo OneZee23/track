@@ -4,8 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes |
-| `< 0.3.0` | No |
+| `0.0.x` | Yes |
 
 ## Security Model
 

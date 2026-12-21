@@ -1,17 +1,41 @@
 use std::net::SocketAddr;
-use std::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use anyhow::Result;
 use muda::{Menu, PredefinedMenuItem, Submenu};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(target_os = "macos")]
+use tao::platform::macos::WindowBuilderExtMacOS;
 use tao::window::WindowBuilder;
 use tokio::sync::broadcast;
-use wry::WebViewBuilder;
+use wry::{DragDropEvent, NewWindowResponse, WebViewBuilder};
 
 use crate::api::{build_router, AppState};
 use crate::db::Database;
+
+#[derive(Debug)]
+enum UserEvent {
+    FileDragState(bool),
+    FileDrop(Vec<PathBuf>),
+}
+
+fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:"))
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+}
 
 pub fn run_native_app(db: Database, host: String, port: u16, token: Option<String>) -> Result<()> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u16, String>>();
@@ -31,12 +55,6 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
 
         rt.block_on(async move {
             let (events_tx, _) = broadcast::channel(128);
-            let state = AppState {
-                db,
-                events: events_tx,
-                auth_token: token,
-            };
-            let app = build_router(state);
 
             // Try requested port first, fallback to ephemeral port if busy
             let primary: SocketAddr = format!("{}:{}", host, port)
@@ -54,7 +72,18 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
                 },
             };
 
-            let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+            let local_addr = listener.local_addr().ok();
+            let bound_port = local_addr.map(|a| a.port()).unwrap_or(port);
+            let local_desktop = local_addr.map(|a| a.ip().is_loopback()).unwrap_or(true);
+
+            let state = AppState {
+                db,
+                events: events_tx,
+                auth_token: token,
+                local_desktop,
+            };
+            let app = build_router(state);
+
             tracing::info!(
                 "Track (Trk) server listening on http://127.0.0.1:{}",
                 bound_port
@@ -73,9 +102,11 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
         .map_err(|_| anyhow::anyhow!("Server thread exited unexpectedly"))?
         .map_err(|e| anyhow::anyhow!("Failed to start embedded server: {}", e))?;
 
-    let url = format!("http://127.0.0.1:{}/", bound_port);
+    let app_origin = format!("http://127.0.0.1:{}", bound_port);
+    let url = format!("{}/", app_origin);
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
 
     // Standard macOS menu bar so Cmd+C / Cmd+V / Cmd+A / Cmd+Z / Cmd+Q work natively
     #[cfg(target_os = "macos")]
@@ -116,27 +147,120 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
         menu
     };
 
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_title("Track")
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 600.0))
-        .build(&event_loop)?;
+        .with_min_inner_size(LogicalSize::new(900.0, 600.0));
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .with_titlebar_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_hidden(true);
+    let window = std::rc::Rc::new(builder.build(&event_loop)?);
 
-    let _webview = WebViewBuilder::new()
+    let is_file_drag = Arc::new(AtomicBool::new(false));
+    let drag_flag = Arc::clone(&is_file_drag);
+    let drag_proxy = proxy.clone();
+    let nav_origin = app_origin.clone();
+
+    let webview = WebViewBuilder::new()
         .with_url(&url)
-        .with_background_color((34, 37, 42, 255))
+        .with_background_color((28, 30, 35, 255))
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
-        .build(&window)?;
+        .with_navigation_handler(move |target_url| {
+            if target_url.starts_with(&nav_origin) || target_url == "about:blank" {
+                true
+            } else {
+                open_external_url(&target_url);
+                false
+            }
+        })
+        .with_new_window_req_handler(|target_url, _features| {
+            open_external_url(&target_url);
+            NewWindowResponse::Deny
+        })
+        .with_drag_drop_handler(move |event| match event {
+            DragDropEvent::Enter { paths, .. } => {
+                if paths.is_empty() {
+                    drag_flag.store(false, Ordering::Relaxed);
+                    false
+                } else {
+                    drag_flag.store(true, Ordering::Relaxed);
+                    let _ = drag_proxy.send_event(UserEvent::FileDragState(true));
+                    true
+                }
+            }
+            DragDropEvent::Over { .. } => drag_flag.load(Ordering::Relaxed),
+            DragDropEvent::Drop { paths, .. } => {
+                let was_file = drag_flag.swap(false, Ordering::Relaxed);
+                if paths.is_empty() {
+                    if was_file {
+                        let _ = drag_proxy.send_event(UserEvent::FileDragState(false));
+                    }
+                    false
+                } else {
+                    let _ = drag_proxy.send_event(UserEvent::FileDragState(false));
+                    let _ = drag_proxy.send_event(UserEvent::FileDrop(paths));
+                    true
+                }
+            }
+            DragDropEvent::Leave if drag_flag.swap(false, Ordering::Relaxed) => {
+                let _ = drag_proxy.send_event(UserEvent::FileDragState(false));
+                true
+            }
+            _ => false,
+        });
+
+    #[cfg(target_os = "macos")]
+    let webview = {
+        let window = std::rc::Rc::downgrade(&window);
+        let ipc_url = url.clone();
+        webview
+            .with_initialization_script("window.__TRK_MACOS__ = true;")
+            .with_ipc_handler(move |message| {
+                if message.body() != "drag" || message.uri() != ipc_url.as_str() {
+                    return;
+                }
+                if let Some(window) = window.upgrade() {
+                    if let Err(error) = window.drag_window() {
+                        tracing::warn!("Window drag failed: {}", error);
+                    }
+                }
+            })
+    };
+    let webview = webview.build(window.as_ref())?;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::FileDragState(active)) => {
+                let script = format!(
+                    "if (typeof window.__trkSetFileDrag === 'function') window.__trkSetFileDrag({});",
+                    if active { "true" } else { "false" }
+                );
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::FileDrop(paths)) => {
+                let strings: Vec<String> = paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                if let Ok(json_paths) = serde_json::to_string(&strings) {
+                    let script = format!(
+                        "if (typeof window.__trkOnFileDrop === 'function') window.__trkOnFileDrop({});",
+                        json_paths
+                    );
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+            _ => {}
         }
     });
 }

@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Track version
-      placeholder: "e.g. 0.3.0 (`trk --version`)"
+      placeholder: "e.g. 0.0.2 (`trk --version`)"
     validations:
       required: true
   - type: dropdown
