@@ -8,7 +8,7 @@ cask "track" do
   homepage "https://github.com/OneZee23/track"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "Track.app"
   binary "#{appdir}/Track.app/Contents/MacOS/trk"
