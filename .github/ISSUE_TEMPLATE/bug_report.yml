@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a crash, UI glitch, MCP issue, or packaging problem in Track
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch Track.app (or run `trk serve` / `trk mcp`)
+        2. ...
+        3. See error
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Track version
+      placeholder: "e.g. 0.3.0 (`trk --version`)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Install / run mode
+      options:
+        - macOS app (Homebrew Cask)
+        - macOS app (GitHub Release DMG / ZIP)
+        - Headless CLI (`brew install` / `cargo build --no-default-features`)
+        - Docker container
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS & architecture
+      placeholder: "e.g. macOS 15.3 (Apple Silicon) / Ubuntu 24.04 (x86_64)"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Please strip any personal task names or tokens before posting.
+      render: text

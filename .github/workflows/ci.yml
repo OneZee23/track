@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-desktop:
+    name: macOS Apple Silicon (desktop + package)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (desktop)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test (desktop)
+        run: cargo test --locked
+      - name: Build & package smoke test
+        run: ./scripts/build-macos-app.sh --package
+
+  linux-headless:
+    name: Linux headless (stable + MSRV 1.92)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["stable", "1.92.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (headless)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Test (headless)
+        run: cargo test --locked --no-default-features
+
+  docker-smoke:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t track:ci .
+      - name: Verify binary inside image
+        run: docker run --rm --entrypoint trk track:ci --version

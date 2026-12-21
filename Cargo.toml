@@ -1,0 +1,48 @@
+[package]
+name = "track"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+description = "Track (Trk) — native macOS & self-hosted Kanban board in pure Rust with SQLite, Things 3-inspired calm aesthetics, and built-in MCP server for AI agents"
+repository = "https://github.com/OneZee23/track"
+readme = "README.md"
+keywords = ["kanban", "mcp", "macos", "sqlite", "tasks"]
+categories = ["command-line-utilities", "gui"]
+
+[[bin]]
+name = "trk"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:wry", "dep:muda"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Native desktop window (macOS Cocoa + WKWebView, zero Electron/Node)
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+muda = { version = "0.22", optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

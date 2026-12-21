@@ -1,0 +1,26 @@
+# Rust build output
+/target/
+
+# Local SQLite databases & personal data (never commit!)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Built macOS bundles, packages & release archives
+/dist/
+*.app/
+*.dmg
+*.zip
+
+# Signing & local agent scratch folders
+*.p12
+*.mobileprovision
+/skills/
+
+# OS & editor files
+.DS_Store
+.env
+.env.*

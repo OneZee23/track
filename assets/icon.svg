@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Track</title>
+  <defs>
+    <path id="shell" d="M390 100H634C735 100 786 100 837 129C861 143 881 163 895 187C924 238 924 289 924 390V634C924 735 924 786 895 837C881 861 861 881 837 895C786 924 735 924 634 924H390C289 924 238 924 187 895C163 881 143 861 129 837C100 786 100 735 100 634V390C100 289 100 238 129 187C143 163 163 143 187 129C238 100 289 100 390 100Z"/>
+    <clipPath id="bounds"><use xlink:href="#shell"/></clipPath>
+    <linearGradient id="grass" x1=".25" y1="0" x2=".65" y2="1">
+      <stop stop-color="#56bf78"/>
+      <stop offset=".48" stop-color="#33a762"/>
+      <stop offset="1" stop-color="#207348"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#f3ffd7" stop-opacity=".65"/>
+      <stop offset=".45" stop-color="#dfffc4" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#092f21" stop-opacity=".5"/>
+    </linearGradient>
+    <linearGradient id="mint" x2="0" y2="1">
+      <stop stop-color="#a4d7b9"/>
+      <stop offset="1" stop-color="#6db194"/>
+    </linearGradient>
+    <filter id="soft" x="-40%" y="-50%" width="180%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+  </defs>
+
+  <use xlink:href="#shell" y="14" fill="#061e14" opacity=".29" filter="url(#soft)"/>
+  <g clip-path="url(#bounds)">
+    <path fill="url(#grass)" d="M0 0h1024v1024H0z"/>
+    <path fill="#c0ec8b" opacity=".24" d="M0 0h900L0 450zM0 1086l1024-512v450H0z"/>
+    <path fill="#115734" opacity=".36" d="M0 450l1024-512v20L0 470zM0 1066l1024-512v20L0 1086z"/>
+    <path fill="#e3ffc2" opacity=".46" d="M0 483l1024-512v12L0 495zM0 1042l1024-512v12L0 1054z"/>
+    <path fill="#ffe29a" d="M76 685l108-54v20L76 705zM300 573l108-54v20l-108 54zM524 461l108-54v20l-108 54zM840 303l108-54v20l-108 54z"/>
+
+    <!-- Ground projection of the two rising arms. -->
+    <path fill="#083e2b" opacity=".68" filter="url(#soft)" d="M208 672l128-64 120 60 248-124 140 70-388 194z"/>
+    <path fill="#0d5439" opacity=".66" d="M202 656l128-64 116 58 242-121 134 67-376 188z"/>
+
+    <!-- Vertical faces and the folded ivory surface. -->
+    <path fill="#cce4c9" d="M202 491l244 183 376-396v104L446 778 202 595z"/>
+    <path fill="url(#mint)" d="M446 674l376-396v104L446 778z"/>
+    <path fill="#fff3d7" d="M202 491l128-64 116 87 242-303 134 67-376 396z"/>
+    <path fill="#fff9e8" d="M446 514l242-303 134 67-376 396z"/>
+    <path fill="#fffff6" d="M202 491l128-64 116 87-116-78-120 61zM446 514l242-303 134 67-6 6-126-63z"/>
+    <path fill="#fffef1" d="M202 491l244 183 376-396v9L446 686 202 501z"/>
+    <path fill="#f6ffe0" opacity=".62" d="M440 681l6 5v92l-6-5z"/>
+    <use xlink:href="#shell" fill="none" stroke="url(#rim)" stroke-width="10"/>
+  </g>
+</svg>
