@@ -24,6 +24,7 @@ Each release lists its date (`YYYY-MM-DD`) and highlights grouped by **Added**, 
   - Seamless integrated macOS titlebar with traffic lights aligned inside the sidebar.
   - Refined dark and light palettes, quieter columns, elevated cards, compact navigation, and grouped inset detail/settings sections.
   - Refined app icon (`assets/icon.svg`, `assets/icon-1024.png`, `assets/AppIcon.icns`) with balanced macOS squircle padding and checkmark proportions.
+- **Native macOS window lifecycle**: pressing `⌘W` or clicking the red close button now hides the window while keeping Track (and its embedded HTTP/MCP server) running in the Dock, just like Things 3 and Telegram; clicking the Dock icon or `Window → Показать Track` restores the window instantly, while `⌘Q` quits completely.
 - **Release notes automation**: GitHub Release workflow now extracts the matching dated section from `CHANGELOG.md` automatically.
 
 ### Fixed

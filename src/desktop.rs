@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use anyhow::Result;
-use muda::{Menu, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "macos")]
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -21,6 +22,8 @@ use crate::db::Database;
 enum UserEvent {
     FileDragState(bool),
     FileDrop(Vec<PathBuf>),
+    #[cfg(target_os = "macos")]
+    ShowWindow,
 }
 
 fn open_external_url(url: &str) {
@@ -134,13 +137,24 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
             &PredefinedMenuItem::select_all(None),
         ]);
 
+        let show_window_item = MenuItem::with_id("show_window", "Показать Track", true, None);
+        let show_window_id = show_window_item.id().clone();
         let window_menu = Submenu::new("Окно", true);
         let _ = window_menu.append_items(&[
+            &show_window_item,
+            &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::minimize(None),
             &PredefinedMenuItem::maximize(None),
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::close_window(None),
         ]);
+
+        let menu_proxy = proxy.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if event.id == show_window_id {
+                let _ = menu_proxy.send_event(UserEvent::ShowWindow);
+            }
+        })));
 
         let _ = menu.append_items(&[&app_menu, &edit_menu, &window_menu]);
         menu.init_for_nsapp();
@@ -238,7 +252,25 @@ pub fn run_native_app(db: Database, host: String, port: u16, token: Option<Strin
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::Exit;
+                #[cfg(target_os = "macos")]
+                {
+                    if window.fullscreen().is_some() {
+                        window.set_fullscreen(None);
+                    }
+                    window.set_visible(false);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } | Event::UserEvent(UserEvent::ShowWindow) => {
+                if window.is_minimized() {
+                    window.set_minimized(false);
+                }
+                window.set_visible(true);
+                window.set_focus();
             }
             Event::UserEvent(UserEvent::FileDragState(active)) => {
                 let script = format!(
