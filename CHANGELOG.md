@@ -6,6 +6,18 @@ Each release lists its date (`YYYY-MM-DD`) and highlights grouped by **Added**, 
 
 ---
 
+## [0.0.3] - 2026-12-22
+
+### Added
+- **Ambient Sync Core (SQLite + MCP + REST)**:
+  - Atomic optimistic locking via `tasks.revision` (`expected_revision` on `update_task`, `move_task`, and `apply_sync_event`).
+  - Human-priority protection via `tasks.manual_status_lock`: moving a card manually pins its status so background sync never fights your board, while keeping a one-click **«Автосинк»** (`Включён` / `Закреплён вручную`) toggle inside the task drawer.
+  - Activity freshness tracking (`tasks.last_work_at`) updated on task work and comments.
+  - External entity links (`task_links` table) supporting threads, GitHub PRs, Jira issues, and git branches (`t3_thread`, `github_pr`, `jira_issue`, `git_branch`), surfaced as compact chips in the task drawer when present.
+  - Idempotent mutation ledger (`sync_operations` table with `operation_id UNIQUE`) and new **`apply_sync_event`** MCP tool (16 MCP tools total) + `POST /api/sync/event` HTTP endpoint for safe, deduplicated background reconciliation.
+
+---
+
 ## [0.0.2] - 2026-12-21
 
 ### Added

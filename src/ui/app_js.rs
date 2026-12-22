@@ -1189,6 +1189,20 @@ pub const APP_JS: &str = r##"(() => {
 
     $('drawerTiming').textContent = `Создана ${createdStr} · В колонке «${col?.name || ''}»: ${age.longLabel}`;
 
+    const syncLocked = Boolean(d.manual_status_lock);
+    const linksHtml = (d.links || []).length
+      ? `<div class="prop-pill group-row sync-links-row">Связи
+          <span class="prop-value sync-links-list">${d.links.map((lk) => {
+            const label = lk.label || lk.external_id;
+            const safeUrl = sanitizeHref(lk.external_id || '');
+            const tip = `${lk.kind}: ${lk.external_id}${lk.segment ? ' (' + lk.segment + ')' : ''}`;
+            return safeUrl
+              ? `<a class="sync-link-chip" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(tip)}">${escapeHtml(label)}</a>`
+              : `<span class="sync-link-chip" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+          }).join('')}</span>
+        </div>`
+      : '';
+
     $('drawerProps').innerHTML = `
       <button type="button" class="prop-pill group-row" id="dStatusPill">Статус
         <span class="prop-value">${statusIcon(col, 16)}${escapeHtml(col?.name || '')}</span>
@@ -1202,12 +1216,21 @@ pub const APP_JS: &str = r##"(() => {
       <button type="button" class="prop-pill group-row" id="dTagsPill">Теги
         <span class="prop-value">${hasLabels ? d.labels.map(renderTag).join('') : 'Добавить'}</span>
       </button>
+      <button type="button" class="prop-pill group-row" id="dSyncLockPill" title="${syncLocked ? 'Статус закреплён вручную — фоновый синк не двигает карточку. Нажмите, чтобы включить автосинк.' : 'Фоновый Track Sync может автоматически обновлять статус. Нажмите, чтобы закрепить статус вручную.'}">Автосинк
+        <span class="prop-value"><span class="sync-dot ${syncLocked ? 'locked' : 'auto'}"></span>${syncLocked ? 'Закреплён вручную' : 'Включён'}</span>
+      </button>
+      ${linksHtml}
     `;
 
     $('dStatusPill').onclick = (e) => openStatusPicker(e.currentTarget, d.status_id, (id) => patchActiveTask({ status: id }));
     $('dPrioPill').onclick = (e) => openPriorityPicker(e.currentTarget, d.priority || 0, (p) => patchActiveTask({ priority: p }));
     $('dSpacePill').onclick = (e) => openSpacePicker(e.currentTarget, d.space_id, (id) => patchActiveTask({ space: id }));
     $('dTagsPill').onclick = (e) => openTagsPicker(e.currentTarget, d.labels || [], (lbls) => patchActiveTask({ labels: lbls }));
+    $('dSyncLockPill').onclick = async () => {
+      const nextLock = !Boolean(state.activeTaskDetail?.manual_status_lock);
+      await patchActiveTask({ manual_status_lock: nextLock });
+      toast(nextLock ? 'Статус закреплён вручную' : 'Автосинк статуса включён');
+    };
 
     renderDrawerListsOnly();
   }

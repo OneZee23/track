@@ -20,8 +20,8 @@ use crate::db::Database;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::models::{
     ArchiveDoneInput, BoardEvent, CreateAttachmentInput, CreateColumnInput, CreateCommentInput,
-    CreateSpaceInput, CreateSubtaskInput, CreateTaskInput, MoveTaskInput, TaskFilter,
-    UpdateColumnInput, UpdateSubtaskInput, UpdateTaskInput,
+    CreateSpaceInput, CreateSubtaskInput, CreateTaskInput, MoveTaskInput, SyncEventInput,
+    TaskFilter, UpdateColumnInput, UpdateSubtaskInput, UpdateTaskInput,
 };
 use crate::ui;
 
@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/comments", post(add_comment))
         .route("/api/tasks/{id}/attachments", post(add_attachment))
         .route("/api/tasks/archive-done", post(archive_done))
+        .route("/api/sync/event", post(apply_sync_event))
         // Subtasks
         .route(
             "/api/subtasks/{id}",
@@ -499,6 +500,30 @@ async fn move_task(
         Ok(detail) => {
             state.emit("task.moved", Some(detail.task.id.clone()));
             Json(detail).into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn apply_sync_event(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SyncEventInput>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    match state.db.apply_sync_event(input) {
+        Ok(res) => {
+            if res.applied {
+                let kind = if res.outcome == "created" {
+                    "task.created"
+                } else {
+                    "task.updated"
+                };
+                state.emit(kind, res.task.as_ref().map(|t| t.task.id.clone()));
+            }
+            Json(res).into_response()
         }
         Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }

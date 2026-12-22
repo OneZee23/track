@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::db::Database;
 use crate::models::{
     BoardEvent, CreateAttachmentInput, CreateCommentInput, CreateSubtaskInput, CreateTaskInput,
-    MoveTaskInput, TaskFilter, UpdateSubtaskInput, UpdateTaskInput,
+    MoveTaskInput, SyncEventInput, TaskFilter, UpdateSubtaskInput, UpdateTaskInput,
 };
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +396,19 @@ fn execute_tool(
                 .map(|s| s.to_string());
             Ok(serde_json::to_value(db.get_board_summary(space)?)?)
         }
+        "apply_sync_event" => {
+            let input: SyncEventInput = serde_json::from_value(args)?;
+            let res = db.apply_sync_event(input)?;
+            if res.applied {
+                let kind = if res.outcome == "created" {
+                    "task.created"
+                } else {
+                    "task.updated"
+                };
+                emit(events, kind, res.task.as_ref().map(|t| t.task.id.clone()));
+            }
+            Ok(serde_json::to_value(res)?)
+        }
         other => Err(anyhow::anyhow!("Unknown tool: {}", other)),
     }
 }
@@ -480,7 +493,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_task",
-            "description": "Update task fields (title, description, priority, labels, due_date, estimate, space, status, archived).",
+            "description": "Update task fields (title, description, priority, labels, due_date, estimate, space, status, archived, manual_status_lock). Supports optional expected_revision for optimistic locking.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -493,19 +506,22 @@ fn tool_definitions() -> Value {
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "due_date": { "type": ["string", "null"] },
                     "estimate": { "type": ["string", "null"] },
-                    "archived": { "type": "boolean" }
+                    "archived": { "type": "boolean" },
+                    "expected_revision": { "type": "integer", "description": "Optional optimistic lock revision" },
+                    "manual_status_lock": { "type": "boolean", "description": "Pin/unpin status against automated sync moves" }
                 },
                 "required": ["task"]
             }
         },
         {
             "name": "move_task",
-            "description": "Move a task to another workflow column (backlog -> ready -> in_progress -> review -> testing -> done) with an optional note.",
+            "description": "Move a task to another workflow column (backlog -> ready -> in_progress -> review -> testing -> done) with an optional note and expected_revision check.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Task key (e.g. WRK-1) or UUID" },
                     "status": { "type": "string", "description": "Target column slug or name" },
+                    "expected_revision": { "type": "integer", "description": "Optional optimistic lock revision" },
                     "comment": { "type": "string", "description": "Optional note recorded on the task" },
                     "actor": { "type": "string", "description": "Who moved it (default mcp)" }
                 },
@@ -604,6 +620,48 @@ fn tool_definitions() -> Value {
                     "space": { "type": "string", "description": "Optional space filter (WRK, LIF)" }
                 }
             }
+        },
+        {
+            "name": "apply_sync_event",
+            "description": "Idempotent, revision-safe ambient sync mutation for background automation. Deduplicates by operation_id, resolves tasks by key or external link, respects manual_status_lock and archived tasks, and optionally creates a new task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation_id": { "type": "string", "description": "Deterministic idempotency key for this sync event" },
+                    "task": { "type": "string", "description": "Optional task key (WRK-1) or UUID" },
+                    "status": { "type": "string", "description": "Optional target column slug" },
+                    "comment": { "type": "string", "description": "Optional concise progress note" },
+                    "expected_revision": { "type": "integer", "description": "Optional optimistic lock revision" },
+                    "actor": { "type": "string", "description": "Automation actor name (default track-sync)" },
+                    "link": {
+                        "type": "object",
+                        "description": "Optional external entity link (t3_thread, pr, issue, incident, url) used to resolve or attach to the task",
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "external_id": { "type": "string" },
+                            "label": { "type": "string" },
+                            "segment": { "type": "string" }
+                        },
+                        "required": ["kind", "external_id"]
+                    },
+                    "create": {
+                        "type": "object",
+                        "description": "Optional CreateTaskInput payload used only if no existing task matched by key or link",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "space": { "type": "string" },
+                            "status": { "type": "string" },
+                            "description": { "type": "string" },
+                            "priority": { "type": "integer" },
+                            "labels": { "type": "array", "items": { "type": "string" } },
+                            "due_date": { "type": "string" },
+                            "estimate": { "type": "string" }
+                        },
+                        "required": ["title"]
+                    }
+                },
+                "required": ["operation_id"]
+            }
         }
     ])
 }
@@ -677,7 +735,7 @@ mod tests {
         let tools = handle_mcp_request(&db, None, rpc(Some(json!(2)), "tools/list", json!({})))
             .expect("tools/list must respond");
         let tool_arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tool_arr.len(), 15);
+        assert_eq!(tool_arr.len(), 16);
 
         let resources =
             handle_mcp_request(&db, None, rpc(Some(json!(3)), "resources/list", json!({})))
@@ -834,6 +892,72 @@ mod tests {
         )
         .expect("resources/read response");
         assert!(summary.error.is_none());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn apply_sync_event_mcp_tool_is_idempotent() {
+        let (db, path) = temp_db();
+
+        let first = handle_mcp_request(
+            &db,
+            None,
+            rpc(
+                Some(json!(10)),
+                "tools/call",
+                json!({
+                    "name": "apply_sync_event",
+                    "arguments": {
+                        "operation_id": "mcp-sync-op-1",
+                        "actor": "track-sync",
+                        "link": {
+                            "kind": "pr",
+                            "external_id": "https://github.com/OneZee23/track/pull/2",
+                            "label": "PR #2 · v0.0.3 Ambient Sync Core"
+                        },
+                        "create": {
+                            "title": "Ambient Sync Core",
+                            "space": "WRK",
+                            "status": "in_progress",
+                            "priority": 2
+                        }
+                    }
+                }),
+            ),
+        )
+        .expect("apply_sync_event response");
+        assert!(first.error.is_none());
+        let first_res = first.result.unwrap();
+        assert_ne!(first_res.get("isError"), Some(&json!(true)));
+        let parsed: Value =
+            serde_json::from_str(first_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["applied"], true);
+        assert_eq!(parsed["outcome"], "created");
+        assert_eq!(parsed["task"]["links"].as_array().unwrap().len(), 1);
+
+        let replay = handle_mcp_request(
+            &db,
+            None,
+            rpc(
+                Some(json!(11)),
+                "tools/call",
+                json!({
+                    "name": "apply_sync_event",
+                    "arguments": {
+                        "operation_id": "mcp-sync-op-1",
+                        "actor": "track-sync"
+                    }
+                }),
+            ),
+        )
+        .expect("replay response");
+        let replay_res = replay.result.unwrap();
+        assert_ne!(replay_res.get("isError"), Some(&json!(true)));
+        let replay_parsed: Value =
+            serde_json::from_str(replay_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(replay_parsed["applied"], false);
+        assert_eq!(replay_parsed["outcome"], "duplicate");
 
         cleanup(&path);
     }
