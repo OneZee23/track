@@ -58,6 +58,17 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskLink {
+    pub id: String,
+    pub task_id: String,
+    pub kind: String, // t3_thread | pr | issue | incident | url
+    pub external_id: String,
+    pub label: String,
+    pub segment: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub key: String,
@@ -76,6 +87,8 @@ pub struct Task {
     pub position: f64,
     pub source: String, // user | mcp | <agent>
     pub archived: bool,
+    pub revision: i64,
+    pub manual_status_lock: bool,
     pub subtask_total: i64,
     pub subtask_done: i64,
     pub comment_count: i64,
@@ -83,6 +96,7 @@ pub struct Task {
     pub created_at: String,
     pub updated_at: String,
     pub status_changed_at: String,
+    pub last_work_at: String,
     pub completed_at: Option<String>,
 }
 
@@ -93,6 +107,7 @@ pub struct TaskDetail {
     pub subtasks: Vec<Subtask>,
     pub comments: Vec<Comment>,
     pub attachments: Vec<Attachment>,
+    pub links: Vec<TaskLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,15 +191,46 @@ pub struct UpdateTaskInput {
     pub estimate: Option<Option<String>>,
     pub position: Option<f64>,
     pub archived: Option<bool>,
+    pub manual_status_lock: Option<bool>,
+    pub expected_revision: Option<i64>,
     pub actor: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MoveTaskInput {
     pub status: String, // id or slug
     pub position: Option<f64>,
     pub comment: Option<String>,
+    pub expected_revision: Option<i64>,
     pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateTaskLinkInput {
+    pub kind: String, // t3_thread | pr | issue | incident | url
+    pub external_id: String,
+    pub label: Option<String>,
+    pub segment: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncEventInput {
+    pub operation_id: String,
+    pub task: Option<String>, // task key or UUID
+    pub expected_revision: Option<i64>,
+    pub status: Option<String>,
+    pub comment: Option<String>,
+    pub link: Option<CreateTaskLinkInput>,
+    pub create: Option<CreateTaskInput>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncEventResult {
+    pub applied: bool,
+    pub outcome: String, // created | applied | duplicate | rejected_revision | rejected_locked | rejected_archived | not_found
+    pub reason: Option<String>,
+    pub task: Option<TaskDetail>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

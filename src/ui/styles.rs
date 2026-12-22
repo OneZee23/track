@@ -1733,6 +1733,59 @@ input[type="checkbox"]:focus-visible {
   color: var(--danger);
 }
 
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.sync-dot.auto {
+  background: #38B26E;
+  box-shadow: 0 0 0 2.5px rgba(56, 178, 110, 0.16);
+}
+
+.sync-dot.locked {
+  background: #F1B74A;
+  box-shadow: 0 0 0 2.5px rgba(241, 183, 74, 0.16);
+}
+
+.sync-links-row {
+  cursor: default;
+}
+
+.sync-links-row:hover {
+  background: transparent;
+}
+
+.sync-links-list {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.sync-link-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 200px;
+  padding: 1.5px 8px;
+  border-radius: 99px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-decoration: none;
+  transition: background-color var(--motion), color var(--motion);
+}
+
+a.sync-link-chip:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 .drop-overlay {
   position: absolute;
   inset: 0;

@@ -9,8 +9,9 @@ use uuid::Uuid;
 use crate::models::{
     Attachment, BoardSummary, BootstrapPayload, Column, ColumnCount, Comment,
     CreateAttachmentInput, CreateColumnInput, CreateCommentInput, CreateSpaceInput,
-    CreateSubtaskInput, CreateTaskInput, MoveTaskInput, Space, Subtask, Task, TaskDetail,
-    TaskFilter, UpdateColumnInput, UpdateSubtaskInput, UpdateTaskInput,
+    CreateSubtaskInput, CreateTaskInput, CreateTaskLinkInput, MoveTaskInput, Space, Subtask,
+    SyncEventInput, SyncEventResult, Task, TaskDetail, TaskFilter, TaskLink, UpdateColumnInput,
+    UpdateSubtaskInput, UpdateTaskInput,
 };
 
 #[derive(Clone)]
@@ -76,9 +77,12 @@ impl Database {
                 position REAL NOT NULL DEFAULT 1000.0,
                 source TEXT NOT NULL DEFAULT 'user',
                 archived INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 1,
+                manual_status_lock INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 status_changed_at TEXT NOT NULL DEFAULT '',
+                last_work_at TEXT NOT NULL DEFAULT '',
                 completed_at TEXT
             );
 
@@ -119,26 +123,75 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS task_links (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                segment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(task_id, kind, external_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_task_links_task ON task_links(task_id);
+            CREATE INDEX IF NOT EXISTS idx_task_links_ext ON task_links(kind, external_id);
+
+            CREATE TABLE IF NOT EXISTS sync_operations (
+                operation_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             "#,
         )?;
 
-        // Idempotent schema migration for older databases created before status_changed_at existed
-        let has_col: bool = {
+        // Idempotent schema migrations for existing databases
+        let existing_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-            let names: Vec<String> = stmt
+            let rows = stmt
                 .query_map([], |r| r.get::<_, String>(1))?
                 .filter_map(|r| r.ok())
                 .collect();
-            names.iter().any(|n| n == "status_changed_at")
+            rows
         };
-        if !has_col {
+        let has_col = |name: &str| existing_cols.iter().any(|n| n == name);
+
+        if !has_col("status_changed_at") {
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN status_changed_at TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
+        if !has_col("revision") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        if !has_col("manual_status_lock") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN manual_status_lock INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_col("last_work_at") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN last_work_at TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
         conn.execute(
             "UPDATE tasks SET status_changed_at = updated_at WHERE status_changed_at = '' OR status_changed_at IS NULL",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET last_work_at = updated_at WHERE last_work_at = '' OR last_work_at IS NULL",
             [],
         )?;
 
@@ -562,14 +615,17 @@ impl Database {
             position: row.get(14)?,
             source: row.get(15)?,
             archived: row.get::<_, i64>(16)? != 0,
-            subtask_total: row.get(17)?,
-            subtask_done: row.get(18)?,
-            comment_count: row.get(19)?,
-            attachment_count: row.get(20)?,
-            created_at: row.get(21)?,
-            updated_at: row.get(22)?,
-            status_changed_at: row.get(23)?,
-            completed_at: row.get(24)?,
+            revision: row.get(17)?,
+            manual_status_lock: row.get::<_, i64>(18)? != 0,
+            subtask_total: row.get(19)?,
+            subtask_done: row.get(20)?,
+            comment_count: row.get(21)?,
+            attachment_count: row.get(22)?,
+            created_at: row.get(23)?,
+            updated_at: row.get(24)?,
+            status_changed_at: row.get(25)?,
+            last_work_at: row.get(26)?,
+            completed_at: row.get(27)?,
         })
     }
 
@@ -578,11 +634,12 @@ impl Database {
             t.id, t.key, t.space_id, s.key, s.name, s.color,
             t.status_id, c.slug, t.title, t.description, t.labels_json,
             t.priority, t.due_date, t.estimate, t.position, t.source, t.archived,
+            t.revision, t.manual_status_lock,
             (SELECT COUNT(*) FROM subtasks st WHERE st.task_id = t.id) AS subtask_total,
             (SELECT COUNT(*) FROM subtasks st WHERE st.task_id = t.id AND st.done = 1) AS subtask_done,
             (SELECT COUNT(*) FROM comments cm WHERE cm.task_id = t.id AND cm.kind = 'comment') AS comment_count,
             (SELECT COUNT(*) FROM attachments att WHERE att.task_id = t.id) AS attachment_count,
-            t.created_at, t.updated_at, t.status_changed_at, t.completed_at
+            t.created_at, t.updated_at, t.status_changed_at, t.last_work_at, t.completed_at
         FROM tasks t
         JOIN spaces s ON s.id = t.space_id
         JOIN columns c ON c.id = t.status_id
@@ -715,12 +772,64 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        let mut link_stmt = conn.prepare(
+            "SELECT id, task_id, kind, external_id, label, segment, created_at FROM task_links WHERE task_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let links = link_stmt
+            .query_map(params![task.id], |row| {
+                Ok(TaskLink {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    external_id: row.get(3)?,
+                    label: row.get(4)?,
+                    segment: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
         Ok(TaskDetail {
             task,
             subtasks,
             comments,
             attachments,
+            links,
         })
+    }
+
+    fn upsert_task_link_in_conn(
+        conn: &Connection,
+        task_id: &str,
+        link: &CreateTaskLinkInput,
+        now: &str,
+    ) -> Result<()> {
+        let kind = link.kind.trim().to_string();
+        let external_id = link.external_id.trim().to_string();
+        if kind.is_empty() || external_id.is_empty() {
+            return Ok(());
+        }
+        let label = link.label.as_deref().unwrap_or("").trim().to_string();
+        let segment = link.segment.as_deref().unwrap_or("").trim().to_string();
+        conn.execute(
+            r#"
+            INSERT INTO task_links (id, task_id, kind, external_id, label, segment, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(task_id, kind, external_id) DO UPDATE SET
+                label = CASE WHEN excluded.label != '' THEN excluded.label ELSE task_links.label END,
+                segment = CASE WHEN excluded.segment != '' THEN excluded.segment ELSE task_links.segment END
+            "#,
+            params![
+                Uuid::new_v4().to_string(),
+                task_id,
+                kind,
+                external_id,
+                label,
+                segment,
+                now
+            ],
+        )?;
+        Ok(())
     }
 
     fn insert_task_in_conn(conn: &Connection, input: CreateTaskInput) -> Result<String> {
@@ -777,8 +886,9 @@ impl Database {
             INSERT INTO tasks (
                 id, key, space_id, status_id, title, description, priority,
                 labels_json, due_date, estimate, position, source, archived,
-                created_at, updated_at, status_changed_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?13, ?13, ?14)
+                revision, manual_status_lock, created_at, updated_at,
+                status_changed_at, last_work_at, completed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 1, 0, ?13, ?13, ?13, ?13, ?14)
             "#,
             params![
                 task_id,
@@ -845,7 +955,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let current = conn
             .query_row(
-                "SELECT id, space_id, status_id, title, description, priority, labels_json, due_date, estimate, position, archived, status_changed_at, completed_at FROM tasks WHERE id = ?1 OR UPPER(key) = UPPER(?1) LIMIT 1",
+                "SELECT id, space_id, status_id, title, description, priority, labels_json, due_date, estimate, position, archived, status_changed_at, completed_at, revision, manual_status_lock, last_work_at FROM tasks WHERE id = ?1 OR UPPER(key) = UPPER(?1) LIMIT 1",
                 params![id_or_key.trim()],
                 |row| {
                     Ok((
@@ -862,6 +972,9 @@ impl Database {
                         row.get::<_, i64>(10)? != 0,
                         row.get::<_, String>(11)?,
                         row.get::<_, Option<String>>(12)?,
+                        row.get::<_, i64>(13)?,
+                        row.get::<_, i64>(14)? != 0,
+                        row.get::<_, String>(15)?,
                     ))
                 },
             )
@@ -881,7 +994,21 @@ impl Database {
         let mut archived = current.10;
         let mut status_changed_at = current.11;
         let mut completed_at = current.12;
+        let current_revision = current.13;
+        let mut manual_status_lock = current.14;
+        let mut last_work_at = current.15;
         let actor = input.actor.unwrap_or_else(|| "user".into());
+        let is_human = actor == "user";
+
+        if let Some(expected) = input.expected_revision {
+            if expected != current_revision {
+                return Err(anyhow!(
+                    "Конфликт версии: ожидалась ревизия {}, текущая {}",
+                    expected,
+                    current_revision
+                ));
+            }
+        }
 
         if let Some(ref sp) = input.space {
             let (new_sp_id, _) = Self::resolve_space_id(conn, Some(sp))?;
@@ -892,6 +1019,11 @@ impl Database {
         if let Some(ref st) = input.status {
             let new_col = Self::resolve_column(conn, Some(st))?;
             if new_col.id != old_status_id {
+                if !is_human && manual_status_lock {
+                    return Err(anyhow!(
+                        "Статус задачи закреплён вручную (manual_status_lock)"
+                    ));
+                }
                 let old_name: String = conn
                     .query_row(
                         "SELECT name FROM columns WHERE id = ?1",
@@ -901,6 +1033,10 @@ impl Database {
                     .unwrap_or_else(|_| "?".into());
                 status_id = new_col.id.clone();
                 status_changed_at = now.clone();
+                last_work_at = now.clone();
+                if is_human && input.manual_status_lock.is_none() {
+                    manual_status_lock = true;
+                }
                 if input.position.is_none() {
                     let max_pos: f64 = conn.query_row(
                         "SELECT COALESCE(MAX(position), 0.0) FROM tasks WHERE status_id = ?1 AND archived = 0",
@@ -915,6 +1051,12 @@ impl Database {
                     completed_at = None;
                 }
                 status_changed_msg = Some(format!("Статус: {} → {}", old_name, new_col.name));
+            }
+        }
+
+        if let Some(lock_val) = input.manual_status_lock {
+            if is_human || !manual_status_lock {
+                manual_status_lock = lock_val;
             }
         }
 
@@ -955,14 +1097,17 @@ impl Database {
             archived = arch;
         }
 
+        let next_revision = current_revision + 1;
+
         conn.execute(
             r#"
             UPDATE tasks SET
                 space_id = ?1, status_id = ?2, title = ?3, description = ?4,
                 priority = ?5, labels_json = ?6, due_date = ?7, estimate = ?8,
-                position = ?9, archived = ?10, updated_at = ?11, status_changed_at = ?12,
-                completed_at = ?13
-            WHERE id = ?14
+                position = ?9, archived = ?10, revision = ?11, manual_status_lock = ?12,
+                updated_at = ?13, status_changed_at = ?14, last_work_at = ?15,
+                completed_at = ?16
+            WHERE id = ?17
             "#,
             params![
                 space_id,
@@ -975,8 +1120,11 @@ impl Database {
                 estimate,
                 position,
                 if archived { 1 } else { 0 },
+                next_revision,
+                if manual_status_lock { 1 } else { 0 },
                 now,
                 status_changed_at,
+                last_work_at,
                 completed_at,
                 task_id
             ],
@@ -1015,6 +1163,7 @@ impl Database {
                 UpdateTaskInput {
                     status: Some(input.status),
                     position: input.position,
+                    expected_revision: input.expected_revision,
                     actor: Some(actor.clone()),
                     ..Default::default()
                 },
@@ -1027,12 +1176,226 @@ impl Database {
                         "INSERT INTO comments (id, task_id, author, kind, body, created_at) VALUES (?1, ?2, ?3, 'comment', ?4, ?5)",
                         params![Uuid::new_v4().to_string(), id, actor, body, now],
                     )?;
+                    tx.execute(
+                        "UPDATE tasks SET last_work_at = ?1, updated_at = ?1 WHERE id = ?2",
+                        params![now, id],
+                    )?;
                 }
             }
             tx.commit()?;
             id
         };
         self.get_task_detail(&task_id)
+    }
+
+    /// Atomic, idempotent sync mutation for background automation (`Track Sync`).
+    /// Enforces `operation_id` deduplication, optimistic `expected_revision`, archived protection,
+    /// and human-priority `manual_status_lock` inside a single IMMEDIATE SQLite transaction.
+    pub fn apply_sync_event(&self, input: SyncEventInput) -> Result<SyncEventResult> {
+        let op_id = input.operation_id.trim().to_string();
+        if op_id.is_empty() {
+            return Err(anyhow!("operation_id обязателен"));
+        }
+        let actor = input
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("track-sync")
+            .to_string();
+        let now = Utc::now().to_rfc3339();
+
+        let (applied, outcome, reason, resolved_task_id): (
+            bool,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            // 1. Idempotency check
+            let existing_op: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT task_id, outcome FROM sync_operations WHERE operation_id = ?1",
+                    params![op_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let result = if let Some((prev_task_id, prev_outcome)) = existing_op {
+                (
+                    false,
+                    "duplicate".into(),
+                    Some(format!("Операция уже обработана ({prev_outcome})")),
+                    prev_task_id,
+                )
+            } else {
+                // 2. Resolve existing task by key/UUID or by link
+                let mut target_id: Option<String> = None;
+                if let Some(ref ref_str) = input.task {
+                    let trimmed = ref_str.trim();
+                    if !trimmed.is_empty() {
+                        target_id = tx
+                            .query_row(
+                                "SELECT id FROM tasks WHERE id = ?1 OR UPPER(key) = UPPER(?1) LIMIT 1",
+                                params![trimmed],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                    }
+                }
+                if target_id.is_none() {
+                    if let Some(ref link) = input.link {
+                        target_id = tx
+                            .query_row(
+                                "SELECT task_id FROM task_links WHERE kind = ?1 AND external_id = ?2 ORDER BY created_at DESC LIMIT 1",
+                                params![link.kind.trim(), link.external_id.trim()],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                    }
+                }
+
+                // 3. Apply or create
+                if let Some(tid) = target_id {
+                    let (archived, rev, locked, current_status_id): (bool, i64, bool, String) = tx
+                    .query_row(
+                        "SELECT archived, revision, manual_status_lock, status_id FROM tasks WHERE id = ?1",
+                        params![tid],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)? != 0,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)? != 0,
+                                r.get::<_, String>(3)?,
+                            ))
+                        },
+                    )?;
+
+                    if archived {
+                        tx.execute(
+                        "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, ?2, ?3, 'sync', 'rejected_archived', 'Task is archived', ?4)",
+                        params![op_id, tid, actor, now],
+                    )?;
+                        (
+                            false,
+                            "rejected_archived".into(),
+                            Some("Задача в архиве".into()),
+                            Some(tid),
+                        )
+                    } else if input.expected_revision.is_some_and(|exp| exp != rev) {
+                        let msg = format!(
+                            "Конфликт версии: ожидалась {}, текущая {}",
+                            input.expected_revision.unwrap_or_default(),
+                            rev
+                        );
+                        tx.execute(
+                        "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, ?2, ?3, 'sync', 'rejected_revision', ?4, ?5)",
+                        params![op_id, tid, actor, msg, now],
+                    )?;
+                        (false, "rejected_revision".into(), Some(msg), Some(tid))
+                    } else {
+                        let wants_status_change = if let Some(ref st) = input.status {
+                            let new_col = Self::resolve_column(&tx, Some(st))?;
+                            new_col.id != current_status_id
+                        } else {
+                            false
+                        };
+
+                        if wants_status_change && locked {
+                            let msg = "Статус закреплён вручную (manual_status_lock)".to_string();
+                            tx.execute(
+                            "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, ?2, ?3, 'sync', 'rejected_locked', ?4, ?5)",
+                            params![op_id, tid, actor, msg, now],
+                        )?;
+                            (false, "rejected_locked".into(), Some(msg), Some(tid))
+                        } else {
+                            if wants_status_change {
+                                Self::update_task_in_conn(
+                                    &tx,
+                                    &tid,
+                                    UpdateTaskInput {
+                                        status: input.status.clone(),
+                                        expected_revision: Some(rev),
+                                        actor: Some(actor.clone()),
+                                        ..Default::default()
+                                    },
+                                )?;
+                            }
+                            if let Some(ref comment) = input.comment {
+                                let body = comment.trim().to_string();
+                                if !body.is_empty() {
+                                    tx.execute(
+                                    "INSERT INTO comments (id, task_id, author, kind, body, created_at) VALUES (?1, ?2, ?3, 'comment', ?4, ?5)",
+                                    params![Uuid::new_v4().to_string(), tid, actor, body, now],
+                                )?;
+                                    tx.execute(
+                                    "UPDATE tasks SET revision = revision + 1, last_work_at = ?1, updated_at = ?1 WHERE id = ?2",
+                                    params![now, tid],
+                                )?;
+                                }
+                            }
+                            if let Some(ref link) = input.link {
+                                Self::upsert_task_link_in_conn(&tx, &tid, link, &now)?;
+                            }
+                            tx.execute(
+                            "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, ?2, ?3, 'sync', 'applied', '', ?4)",
+                            params![op_id, tid, actor, now],
+                        )?;
+                            (true, "applied".into(), None, Some(tid))
+                        }
+                    }
+                } else if let Some(mut create_input) = input.create {
+                    if create_input.source.is_none() {
+                        create_input.source = Some(actor.clone());
+                    }
+                    let new_id = Self::insert_task_in_conn(&tx, create_input)?;
+                    if let Some(ref link) = input.link {
+                        Self::upsert_task_link_in_conn(&tx, &new_id, link, &now)?;
+                    }
+                    if let Some(ref comment) = input.comment {
+                        let body = comment.trim().to_string();
+                        if !body.is_empty() {
+                            tx.execute(
+                            "INSERT INTO comments (id, task_id, author, kind, body, created_at) VALUES (?1, ?2, ?3, 'comment', ?4, ?5)",
+                            params![Uuid::new_v4().to_string(), new_id, actor, body, now],
+                        )?;
+                        }
+                    }
+                    tx.execute(
+                    "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, ?2, ?3, 'create', 'created', '', ?4)",
+                    params![op_id, new_id, actor, now],
+                )?;
+                    (true, "created".into(), None, Some(new_id))
+                } else {
+                    tx.execute(
+                    "INSERT INTO sync_operations (operation_id, task_id, actor, action, outcome, detail, created_at) VALUES (?1, NULL, ?2, 'sync', 'not_found', 'Target task not found', ?3)",
+                    params![op_id, actor, now],
+                )?;
+                    (
+                        false,
+                        "not_found".into(),
+                        Some("Целевая задача не найдена".into()),
+                        None,
+                    )
+                }
+            };
+
+            tx.commit()?;
+            result
+        };
+
+        let task = match resolved_task_id {
+            Some(ref id) => self.get_task_detail(id).ok(),
+            None => None,
+        };
+
+        Ok(SyncEventResult {
+            applied,
+            outcome,
+            reason,
+            task,
+        })
     }
 
     pub fn delete_task(&self, id_or_key: &str) -> Result<()> {
@@ -1721,6 +2084,7 @@ mod tests {
                 MoveTaskInput {
                     status: "done".into(),
                     position: None,
+                    expected_revision: None,
                     comment: Some("Shipped!".into()),
                     actor: Some("tester".into()),
                 },
@@ -1736,6 +2100,7 @@ mod tests {
                 MoveTaskInput {
                     status: "in_progress".into(),
                     position: None,
+                    expected_revision: None,
                     comment: None,
                     actor: None,
                 },
@@ -1749,6 +2114,7 @@ mod tests {
             MoveTaskInput {
                 status: "nonexistent_column".into(),
                 position: None,
+                expected_revision: None,
                 comment: Some("Should rollback".into()),
                 actor: None,
             },
@@ -1766,6 +2132,7 @@ mod tests {
             MoveTaskInput {
                 status: "done".into(),
                 position: None,
+                expected_revision: None,
                 comment: None,
                 actor: None,
             },
@@ -1856,5 +2223,182 @@ mod tests {
         assert_eq!(after_del.task.attachment_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambient_sync_enforces_idempotency_revision_lock_and_links() {
+        let tmp = TempDb::new();
+        let db = Database::open(&tmp.path).unwrap();
+
+        // 1. Create via apply_sync_event with a thread link
+        let created = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-create-1".into(),
+                task: None,
+                status: None,
+                comment: Some("Initial sync capture".into()),
+                expected_revision: None,
+                actor: Some("track-sync".into()),
+                link: Some(CreateTaskLinkInput {
+                    kind: "t3_thread".into(),
+                    external_id: "thread:project:abc:123".into(),
+                    label: Some("Работа | OKgpt".into()),
+                    segment: Some("DEV-1337".into()),
+                }),
+                create: Some(CreateTaskInput {
+                    space: Some("WRK".into()),
+                    status: Some("in_progress".into()),
+                    title: "DEV-1337 sync test".into(),
+                    description: Some("Created by Track Sync".into()),
+                    priority: Some(2),
+                    labels: Some(vec!["ok-repo".into()]),
+                    due_date: None,
+                    estimate: None,
+                    subtasks: None,
+                    attachments: None,
+                    source: None,
+                }),
+            })
+            .unwrap();
+        assert!(created.applied);
+        assert_eq!(created.outcome, "created");
+        let task_detail = created.task.expect("created task detail");
+        assert_eq!(task_detail.task.revision, 1);
+        assert!(!task_detail.task.manual_status_lock);
+        assert_eq!(task_detail.links.len(), 1);
+        assert_eq!(task_detail.links[0].kind, "t3_thread");
+        let task_key = task_detail.task.key.clone();
+
+        // 2. Duplicate operation_id is a safe no-op
+        let dup = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-create-1".into(),
+                task: None,
+                status: None,
+                comment: None,
+                expected_revision: None,
+                actor: Some("track-sync".into()),
+                link: None,
+                create: Some(CreateTaskInput {
+                    space: Some("WRK".into()),
+                    status: Some("in_progress".into()),
+                    title: "Should never duplicate".into(),
+                    description: None,
+                    priority: None,
+                    labels: None,
+                    due_date: None,
+                    estimate: None,
+                    subtasks: None,
+                    attachments: None,
+                    source: None,
+                }),
+            })
+            .unwrap();
+        assert!(!dup.applied);
+        assert_eq!(dup.outcome, "duplicate");
+        assert_eq!(dup.task.unwrap().task.key, task_key);
+
+        // 3. Resolve existing task purely by task_link (no task key passed) and move to review
+        let moved = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-move-review".into(),
+                task: None,
+                status: Some("review".into()),
+                comment: Some("PR #2187 opened".into()),
+                expected_revision: Some(1),
+                actor: Some("track-sync".into()),
+                link: Some(CreateTaskLinkInput {
+                    kind: "t3_thread".into(),
+                    external_id: "thread:project:abc:123".into(),
+                    label: Some("Работа | OKgpt".into()),
+                    segment: Some("DEV-1337".into()),
+                }),
+                create: None,
+            })
+            .unwrap();
+        assert!(moved.applied);
+        assert_eq!(moved.outcome, "applied");
+        let moved_task = moved.task.unwrap();
+        assert_eq!(moved_task.task.status_slug, "review");
+        assert!(moved_task.task.revision > 1);
+        assert!(!moved_task.task.manual_status_lock);
+
+        // 4. Stale expected_revision is rejected
+        let stale = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-stale".into(),
+                task: Some(task_key.clone()),
+                status: Some("done".into()),
+                comment: None,
+                expected_revision: Some(1),
+                actor: Some("track-sync".into()),
+                link: None,
+                create: None,
+            })
+            .unwrap();
+        assert!(!stale.applied);
+        assert_eq!(stale.outcome, "rejected_revision");
+        assert_eq!(stale.task.unwrap().task.status_slug, "review");
+
+        // 5. Human drag/move sets manual_status_lock = true and blocks automated status moves
+        let user_moved = db
+            .move_task(
+                &task_key,
+                MoveTaskInput {
+                    status: "in_progress".into(),
+                    position: None,
+                    expected_revision: None,
+                    comment: None,
+                    actor: Some("user".into()),
+                },
+            )
+            .unwrap();
+        assert!(user_moved.task.manual_status_lock);
+        let locked_rev = user_moved.task.revision;
+
+        let blocked = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-blocked-by-lock".into(),
+                task: Some(task_key.clone()),
+                status: Some("done".into()),
+                comment: None,
+                expected_revision: Some(locked_rev),
+                actor: Some("track-sync".into()),
+                link: None,
+                create: None,
+            })
+            .unwrap();
+        assert!(!blocked.applied);
+        assert_eq!(blocked.outcome, "rejected_locked");
+        assert_eq!(blocked.task.unwrap().task.status_slug, "in_progress");
+
+        // 6. Unlocking manual_status_lock allows sync status transitions again
+        let unlocked = db
+            .update_task(
+                &task_key,
+                UpdateTaskInput {
+                    manual_status_lock: Some(false),
+                    actor: Some("user".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!unlocked.task.manual_status_lock);
+
+        let after_unlock = db
+            .apply_sync_event(SyncEventInput {
+                operation_id: "op-after-unlock".into(),
+                task: Some(task_key.clone()),
+                status: Some("done".into()),
+                comment: Some("Merged".into()),
+                expected_revision: Some(unlocked.task.revision),
+                actor: Some("track-sync".into()),
+                link: None,
+                create: None,
+            })
+            .unwrap();
+        assert!(after_unlock.applied);
+        assert_eq!(after_unlock.outcome, "applied");
+        assert_eq!(after_unlock.task.unwrap().task.status_slug, "done");
     }
 }
