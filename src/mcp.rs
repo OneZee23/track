@@ -6,8 +6,8 @@ use tokio::sync::broadcast;
 
 use crate::db::Database;
 use crate::models::{
-    BoardEvent, CreateCommentInput, CreateSubtaskInput, CreateTaskInput, MoveTaskInput, TaskFilter,
-    UpdateSubtaskInput, UpdateTaskInput,
+    BoardEvent, CreateAttachmentInput, CreateCommentInput, CreateSubtaskInput, CreateTaskInput,
+    MoveTaskInput, TaskFilter, UpdateSubtaskInput, UpdateTaskInput,
 };
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +84,7 @@ pub fn handle_mcp_request(
                     "name": "trk",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Track (Trk) — local-first personal Kanban board for life (LIF) and work (WRK). Columns: backlog, ready, in_progress, review, testing, done. Always check get_board_summary or list_tasks before creating duplicates."
+                "instructions": "Track (Trk) — local-first personal Kanban board for life (LIF) and work (WRK). Columns: backlog, ready, in_progress, review, testing, done. Descriptions support Markdown and tasks can include linked local files and folders (`attachments`) for deep context — inspect them via get_task when working on a task, and attach relevant files/folders with add_attachment. Always check get_board_summary or list_tasks before creating duplicates."
             }),
         )),
         "ping" => Some(JsonRpcResponse::ok(req.id, json!({}))),
@@ -337,6 +337,49 @@ fn execute_tool(
             emit(events, "comment.created", Some(cm.task_id.clone()));
             Ok(serde_json::to_value(cm)?)
         }
+        "add_attachment" => {
+            let id_or_key = args
+                .get("task")
+                .or_else(|| args.get("key"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing required field 'task'"))?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing required field 'path'"))?;
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let note = args
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let att = db.add_attachment(
+                id_or_key,
+                CreateAttachmentInput {
+                    path: path.to_string(),
+                    name,
+                    note,
+                },
+            )?;
+            emit(events, "attachment.created", Some(att.task_id.clone()));
+            Ok(serde_json::to_value(att)?)
+        }
+        "remove_attachment" => {
+            let attachment_id = args
+                .get("attachment_id")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing required field 'attachment_id'"))?;
+            db.delete_attachment(attachment_id)?;
+            emit(
+                events,
+                "attachment.deleted",
+                Some(attachment_id.to_string()),
+            );
+            Ok(json!({ "deleted": attachment_id }))
+        }
         "archive_done_tasks" => {
             let days = args
                 .get("older_than_days")
@@ -393,7 +436,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_task",
-            "description": "Get full task details including markdown description, subtasks checklist, and comment/activity history.",
+            "description": "Get full task details including markdown description, linked local files/folders (attachments), subtasks checklist, and comment/activity history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -404,7 +447,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_task",
-            "description": "Create a new task in a space (default WRK) and status column (default backlog). Supports optional checklist subtasks.",
+            "description": "Create a new task in a space (default WRK) and status column (default backlog). Supports markdown description, checklist subtasks, and linked local files/folders.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -417,6 +460,19 @@ fn tool_definitions() -> Value {
                     "due_date": { "type": "string", "description": "YYYY-MM-DD" },
                     "estimate": { "type": "string", "description": "XS, S, M, L, XL or hours" },
                     "subtasks": { "type": "array", "items": { "type": "string" }, "description": "Initial checklist items" },
+                    "attachments": {
+                        "type": "array",
+                        "description": "Optional local files or folders linked to this task for deep context",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Absolute or ~/ local file or folder path" },
+                                "name": { "type": "string", "description": "Optional display label" },
+                                "note": { "type": "string", "description": "Optional context note" }
+                            },
+                            "required": ["path"]
+                        }
+                    },
                     "source": { "type": "string", "description": "Agent name (e.g. claude, codex, voice-bot)" }
                 },
                 "required": ["title"]
@@ -493,7 +549,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_comment",
-            "description": "Add a comment or progress note to a task.",
+            "description": "Add a comment or progress note to a task (supports Markdown).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -502,6 +558,31 @@ fn tool_definitions() -> Value {
                     "author": { "type": "string", "description": "Author name (default mcp)" }
                 },
                 "required": ["task", "body"]
+            }
+        },
+        {
+            "name": "add_attachment",
+            "description": "Link a local file or folder on disk to a task so deep context stays attached for both the user and AI agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Task key (e.g. WRK-1) or UUID" },
+                    "path": { "type": "string", "description": "Absolute or ~/ path to a local file or folder" },
+                    "name": { "type": "string", "description": "Optional custom label (defaults to file or folder name)" },
+                    "note": { "type": "string", "description": "Optional short note describing why this file/folder matters" }
+                },
+                "required": ["task", "path"]
+            }
+        },
+        {
+            "name": "remove_attachment",
+            "description": "Detach a linked local file or folder from a task (does not delete anything on disk).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "attachment_id": { "type": "string", "description": "Attachment UUID from get_task" }
+                },
+                "required": ["attachment_id"]
             }
         },
         {
@@ -596,7 +677,7 @@ mod tests {
         let tools = handle_mcp_request(&db, None, rpc(Some(json!(2)), "tools/list", json!({})))
             .expect("tools/list must respond");
         let tool_arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tool_arr.len(), 13);
+        assert_eq!(tool_arr.len(), 15);
 
         let resources =
             handle_mcp_request(&db, None, rpc(Some(json!(3)), "resources/list", json!({})))
@@ -673,6 +754,52 @@ mod tests {
         let detail: Value = serde_json::from_str(&text).expect("valid task detail json");
         let task_key = detail["key"].as_str().unwrap().to_string();
         assert!(task_key.starts_with("WRK-"));
+
+        let attached = handle_mcp_request(
+            &db,
+            None,
+            rpc(
+                Some(json!(25)),
+                "tools/call",
+                json!({
+                    "name": "add_attachment",
+                    "arguments": {
+                        "task": task_key,
+                        "path": std::env::temp_dir().display().to_string(),
+                        "note": "Temp dir context"
+                    }
+                }),
+            ),
+        )
+        .expect("add_attachment response");
+        assert!(attached.error.is_none());
+        let att_res = attached.result.unwrap();
+        assert_ne!(att_res.get("isError"), Some(&json!(true)));
+        let att_json: Value =
+            serde_json::from_str(att_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let att_id = att_json["id"].as_str().unwrap().to_string();
+        assert_eq!(att_json["kind"], "dir");
+
+        let detached = handle_mcp_request(
+            &db,
+            None,
+            rpc(
+                Some(json!(26)),
+                "tools/call",
+                json!({
+                    "name": "remove_attachment",
+                    "arguments": {
+                        "attachment_id": att_id
+                    }
+                }),
+            ),
+        )
+        .expect("remove_attachment response");
+        assert!(detached.error.is_none());
+        assert_ne!(
+            detached.result.as_ref().unwrap().get("isError"),
+            Some(&json!(true))
+        );
 
         let moved = handle_mcp_request(
             &db,

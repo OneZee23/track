@@ -43,6 +43,21 @@ pub struct Comment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub task_id: String,
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub kind: String, // file | dir
+    pub note: String,
+    pub exists: bool,
+    pub size_bytes: Option<u64>,
+    pub item_count: Option<usize>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub key: String,
@@ -64,6 +79,7 @@ pub struct Task {
     pub subtask_total: i64,
     pub subtask_done: i64,
     pub comment_count: i64,
+    pub attachment_count: i64,
     pub created_at: String,
     pub updated_at: String,
     pub status_changed_at: String,
@@ -76,6 +92,7 @@ pub struct TaskDetail {
     pub task: Task,
     pub subtasks: Vec<Subtask>,
     pub comments: Vec<Comment>,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +102,7 @@ pub struct BootstrapPayload {
     pub tasks: Vec<Task>,
     pub labels: Vec<String>,
     pub auth_enabled: bool,
+    pub local_desktop: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -124,6 +142,13 @@ pub struct UpdateColumnInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CreateAttachmentInput {
+    pub path: String,
+    pub name: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateTaskInput {
     pub space: Option<String>, // space id or key; defaults to WRK / first space
     pub status: Option<String>, // status id or slug; defaults to backlog
@@ -134,6 +159,8 @@ pub struct CreateTaskInput {
     pub due_date: Option<String>,
     pub estimate: Option<String>,
     pub subtasks: Option<Vec<String>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<CreateAttachmentInput>>,
     pub source: Option<String>,
 }
 

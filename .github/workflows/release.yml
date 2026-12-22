@@ -41,6 +41,18 @@ jobs:
       - name: Build & package macOS Apple Silicon release
         run: ./scripts/build-macos-app.sh --package "${VERSION}"
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v ver="${VERSION}" '
+            $0 ~ "^## \\[" ver "\\]" { in_section=1; print; next }
+            in_section && (/^## \[/ || /^---$/) { exit }
+            in_section { print }
+          ' CHANGELOG.md > dist/RELEASE_NOTES.md
+          if [[ ! -s dist/RELEASE_NOTES.md ]]; then
+            echo "No section for ${VERSION} found in CHANGELOG.md; will fall back to --generate-notes."
+            rm -f dist/RELEASE_NOTES.md
+          fi
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -49,9 +61,13 @@ jobs:
             echo "Release ${GITHUB_REF_NAME} already exists; keeping existing assets and checksums."
             exit 0
           fi
+          NOTES_ARGS=(--generate-notes)
+          if [[ -s dist/RELEASE_NOTES.md ]]; then
+            NOTES_ARGS=(--notes-file dist/RELEASE_NOTES.md)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/Track-${VERSION}-macos-arm64.dmg \
             dist/Track-${VERSION}-macos-arm64.zip \
             dist/SHA256SUMS.txt \
             --title "Track ${GITHUB_REF_NAME}" \
-            --generate-notes
+            "${NOTES_ARGS[@]}"

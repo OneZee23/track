@@ -54,8 +54,8 @@ const MANIFEST_JSON: &str = r##"{
   "description": "Local-first Kanban & MCP task tracker",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#22252A",
-  "theme_color": "#22252A",
+  "background_color": "#1C1E23",
+  "theme_color": "#1C1E23",
   "icons": [
     {
       "src": "/icon.svg",
@@ -82,7 +82,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <title>Track</title>
-  <meta name="theme-color" content="#22252A" />
+  <meta name="theme-color" content="#1C1E23" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Trk" />
@@ -95,7 +95,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <div id="authGate" class="auth-gate">
     <form id="authForm" class="auth-box">
       <div class="brand">
-        <img src="/icon.svg" alt="Trk" class="brand-icon" />
+        <img src="/icon.svg" alt="" draggable="false" class="brand-icon" />
         <div class="brand-text">
           <span class="brand-name">Trk</span>
           <span class="brand-sub">Track</span>
@@ -109,16 +109,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
   <div class="app-shell">
     <aside id="sidebar" class="sidebar">
-      <div class="sidebar-header">
+      <div class="sidebar-header" data-window-drag>
         <div class="brand">
-          <img src="/icon.svg" alt="Trk" class="brand-icon" />
+          <img src="/icon.svg" alt="" draggable="false" class="brand-icon" />
           <div class="brand-text">
             <span class="brand-name">Trk</span>
           </div>
         </div>
-        <button class="btn-icon" id="cmdTriggerBtn" title="Команды и поиск (⌘K)">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        </button>
+        <button id="cmdTriggerBtn" class="kbd" title="Команды и поиск (⌘K)" aria-label="Команды и поиск">⌘ K</button>
       </div>
 
       <div class="sidebar-scroll">
@@ -127,31 +125,30 @@ const INDEX_HTML: &str = r##"<!doctype html>
         </div>
 
         <div>
-          <div class="nav-section-label">
-            <span>Пространства</span>
-            <button class="btn-icon" id="addSpaceBtn" style="width:24px;height:24px" title="Новое пространство">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            </button>
-          </div>
+          <div class="nav-section-label">Пространства</div>
           <div class="nav-list" id="spaceNav"></div>
         </div>
       </div>
 
       <div class="sidebar-footer">
+        <div id="offlinePill" class="offline-pill">● Переподключение...</div>
+        <button class="nav-item" id="addSpaceBtn">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span>Новое пространство</span>
+        </button>
         <button class="nav-item" id="openSettingsBtn">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.4" fill="var(--bg-sidebar)" stroke="currentColor" stroke-width="1.4"/><circle cx="10.5" cy="8" r="1.4" fill="var(--bg-sidebar)" stroke="currentColor" stroke-width="1.4"/><circle cx="6.5" cy="11.5" r="1.4" fill="var(--bg-sidebar)" stroke="currentColor" stroke-width="1.4"/></svg>
           <span>Настройки и MCP</span>
         </button>
-        <button class="nav-item" id="themeToggleBtn">
+        <button class="btn-icon" id="themeToggleBtn" aria-labelledby="themeLabel">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.45"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11V2.5z" fill="currentColor"/></svg>
           <span id="themeLabel">Светлая тема</span>
         </button>
-        <div id="offlinePill" class="offline-pill">● Переподключение...</div>
       </div>
     </aside>
 
     <main class="main-area">
-      <header class="page-header">
+      <header class="page-header" data-window-drag>
         <div class="header-top-row">
           <div class="header-title-group">
             <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Меню">
@@ -160,12 +157,20 @@ const INDEX_HTML: &str = r##"<!doctype html>
             <div class="view-title" id="viewTitle">Все задачи</div>
           </div>
 
+          <div class="search-box">
+            <span class="search-ico">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </span>
+            <input id="boardSearchInput" type="text" aria-label="Поиск по доске" placeholder="Поиск по доске" autocomplete="off" />
+            <button type="button" class="search-clear" id="boardSearchClear" title="Очистить">✕</button>
+          </div>
+
           <div class="toolbar-right">
             <div class="segmented" id="viewModeSwitch">
               <button data-view="board" class="active">Доска</button>
               <button data-view="list">Список</button>
             </div>
-            <button class="btn btn-primary" id="newTaskBtn">
+            <button class="btn btn-primary" id="newTaskBtn" title="Создать задачу (N)">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
               <span>Создать</span>
             </button>
@@ -173,15 +178,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
         </div>
 
         <div class="header-toolbar">
-          <div class="toolbar-left">
-            <div class="search-box">
-              <span class="search-ico">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.6"/><path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              </span>
-              <input id="boardSearchInput" type="text" placeholder="Поиск по доске..." autocomplete="off" />
-              <button type="button" class="search-clear" id="boardSearchClear" title="Очистить">✕</button>
-            </div>
-            <div class="space-filter-pills" id="spaceFilterPills"></div>
+          <div class="space-filter-pills" id="spaceFilterPills"></div>
+          <div id="boardScroll" hidden>
+            <button type="button" class="btn-icon" id="prevColumn" title="Предыдущая колонка">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10 3.5L5.5 8l4.5 4.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button type="button" class="btn-icon" id="nextColumn" title="Следующая колонка">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
           </div>
         </div>
       </header>
@@ -201,8 +205,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <div id="popover" class="popover"></div>
 
   <!-- Task Detail Drawer -->
-  <aside id="taskDrawer" class="drawer" aria-hidden="true">
-    <div class="drawer-header">
+  <aside id="taskDrawer" class="drawer" aria-hidden="true" inert>
+    <div class="drawer-header" data-window-drag>
       <div style="display:flex;align-items:center;gap:10px;min-width:0">
         <span id="drawerKeyBadge"></span>
         <span id="drawerKey" class="card-key" style="font-size:14px">WRK-1</span>
@@ -219,35 +223,73 @@ const INDEX_HTML: &str = r##"<!doctype html>
     </div>
 
     <div class="drawer-body">
-      <input id="drawerTitle" class="clean-title-input" placeholder="Название задачи" />
-      <div id="drawerTiming" class="drawer-timing"></div>
-
-      <div class="prop-bar" id="drawerProps"></div>
-
-      <textarea id="drawerDescription" class="clean-desc-input" placeholder="Добавить описание..."></textarea>
-
-      <div class="drawer-divider"></div>
-
-      <div>
-        <div class="section-label">
-          <span>Подзадачи</span>
-          <span id="drawerSubtaskProgress" class="tabular" style="color:var(--text-muted)"></span>
+      <div class="drawer-intro">
+        <textarea id="drawerTitle" class="clean-title-input" rows="1" aria-label="Название задачи" placeholder="Название задачи"></textarea>
+        <div id="drawerTiming" class="drawer-timing"></div>
+        <div class="desc-block" id="drawerDescBlock">
+          <div class="desc-head">
+            <span class="desc-head-hint" id="drawerDescHint">Markdown</span>
+            <button type="button" class="text-action desc-edit-btn" id="toggleDescEditBtn">Редактировать</button>
+          </div>
+          <div id="drawerDescView" class="md-content desc-preview" tabindex="0" role="button" aria-label="Описание задачи. Нажмите для редактирования"></div>
+          <textarea id="drawerDescription" class="clean-desc-input" rows="3" aria-label="Описание" placeholder="Добавить описание (поддерживается Markdown)…"></textarea>
         </div>
-        <div id="drawerSubtasks" class="subtask-list"></div>
-        <form id="addSubtaskForm" style="margin-top:4px">
-          <input id="newSubtaskInput" class="ghost-input" placeholder="+ Добавить подзадачу..." />
-        </form>
       </div>
 
-      <div class="drawer-divider"></div>
+      <section>
+        <h2 class="section-label">Свойства</h2>
+        <div class="group" id="drawerProps"></div>
+      </section>
 
-      <div>
-        <div class="section-label"><span>Комментарии</span></div>
-        <div id="drawerComments" class="comment-list"></div>
-        <form id="addCommentForm" class="comment-composer">
-          <input id="newCommentInput" class="ghost-input" placeholder="Написать комментарий..." />
-          <button class="btn btn-ghost" type="submit" style="height:30px;border:none;font-size:13.5px">Отправить</button>
-        </form>
+      <section id="drawerAttachmentsSection">
+        <h2 class="section-label">
+          <span>Файлы и папки</span>
+          <span id="drawerAttachmentCount" class="mono"></span>
+        </h2>
+        <div class="group attachment-group" id="drawerAttachmentsGroup">
+          <div id="drawerAttachments"></div>
+          <button type="button" class="group-row attach-pick-row text-action" id="pickAttachmentBtn">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3.1l1.4 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+            <span>Выбрать файлы или папки…</span>
+            <span class="attach-drop-hint">или перетащи из Finder</span>
+          </button>
+          <form id="addAttachmentForm" class="group-row">
+            <span class="attach-plus" aria-hidden="true">+</span>
+            <input id="newAttachmentPath" class="ghost-input mono" placeholder="Вставить путь (~/Projects/…)" autocomplete="off" />
+            <button class="text-action" type="submit">Прикрепить</button>
+          </form>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="section-label">
+          <span>Подзадачи</span>
+          <span id="drawerSubtaskProgress" class="mono"></span>
+        </h2>
+        <div class="group">
+          <div id="drawerSubtasks"></div>
+          <form id="addSubtaskForm" class="group-row">
+            <span aria-hidden="true">+</span>
+            <input id="newSubtaskInput" class="ghost-input" placeholder="Добавить подзадачу" />
+          </form>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="section-label">Комментарии</h2>
+        <div class="group">
+          <div id="drawerComments"></div>
+          <form id="addCommentForm" class="group-row comment-composer">
+            <input id="newCommentInput" class="ghost-input" placeholder="Написать комментарий (поддерживается Markdown)…" />
+            <button class="text-action" type="submit">Отправить</button>
+          </form>
+        </div>
+      </section>
+    </div>
+    <div id="drawerDropOverlay" class="drop-overlay" aria-hidden="true">
+      <div class="drop-overlay-card">
+        <svg width="26" height="26" viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3.1l1.4 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+        <span id="drawerDropText">Отпусти, чтобы прикрепить к задаче</span>
       </div>
     </div>
   </aside>
@@ -263,14 +305,15 @@ const INDEX_HTML: &str = r##"<!doctype html>
       </div>
       <div class="composer-body">
         <input id="createTitle" class="clean-title-input" style="font-size:20px" placeholder="Что нужно сделать?" required autocomplete="off" />
-        <textarea id="createDesc" class="clean-desc-input" style="min-height:76px;font-size:14.5px" placeholder="Добавить описание..."></textarea>
+        <textarea id="createDesc" class="clean-desc-input" style="min-height:76px;font-size:14.5px" placeholder="Добавить описание (Markdown)…"></textarea>
+        <div id="createAttachments" class="create-attachments"></div>
       </div>
       <div class="composer-pills">
         <div class="prop-bar" id="createProps"></div>
       </div>
       <div class="composer-footer">
         <label style="display:flex;align-items:center;gap:7px;font-size:13.5px;color:var(--text-secondary);cursor:pointer">
-          <input type="checkbox" id="createMoreToggle" style="accent-color:var(--accent);width:15px;height:15px" /> Создать ещё
+          <input type="checkbox" id="createMoreToggle" class="task-check" /> Создать ещё
         </label>
         <button type="submit" class="btn btn-primary">Создать</button>
       </div>
@@ -309,56 +352,55 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <!-- Settings & Universal AI-Agent MCP Modal -->
   <div id="settingsModal" class="modal-overlay">
     <div class="modal modal-lg">
-      <div class="composer-top" style="padding-bottom:14px;border-bottom:1px solid var(--border-subtle)">
-        <span style="font-weight:650;font-size:16px">Настройки и AI-агенты (MCP)</span>
-        <button type="button" class="btn-icon" data-close-modal="settingsModal">✕</button>
+      <div class="settings-header">
+        <h1>Настройки и MCP</h1>
+        <button type="button" class="btn-icon" data-close-modal="settingsModal" aria-label="Закрыть">✕</button>
       </div>
-      <div class="composer-body" style="max-height:74vh;overflow-y:auto;padding-top:16px;gap:20px">
-        <div>
-          <div class="section-label"><span>Колонки доски</span></div>
-          <div id="columnsManagerList" style="display:flex;flex-direction:column;gap:8px"></div>
-          <form id="addColumnForm" style="display:flex;gap:8px;margin-top:10px">
-            <input id="newColName" class="field-input" style="flex:1" placeholder="Новая колонка" required />
-            <input id="newColSlug" class="field-input mono" style="width:130px" placeholder="slug" required />
-            <input id="newColColor" class="field-input" type="color" value="#38B26E" style="width:44px;padding:4px" />
-            <button class="btn btn-ghost" type="submit">Добавить</button>
-          </form>
-        </div>
-
-        <div class="drawer-divider"></div>
-
-        <div style="display:flex;flex-direction:column;gap:14px">
-          <div class="section-label" style="margin-bottom:0">
-            <span>Подключение AI-агентов (Claude Code, Codex, Antigravity, T3 Code)</span>
+      <div class="settings-body">
+        <section>
+          <h2 class="section-label">Подключение AI-агентов</h2>
+          <div class="group">
+            <details class="mcp-agent-card">
+              <summary class="group-row">Claude Code<span>CLI</span></summary>
+              <div id="mcpClaudeSnippet" class="code-block"></div>
+              <button type="button" class="text-action" id="copyClaudeMcpBtn">Копировать команду stdio</button>
+            </details>
+            <details class="mcp-agent-card">
+              <summary class="group-row">Codex<span>CLI</span></summary>
+              <div id="mcpCodexSnippet" class="code-block"></div>
+              <button type="button" class="text-action" id="copyCodexMcpBtn">Копировать команду stdio</button>
+            </details>
+            <details class="mcp-agent-card">
+              <summary class="group-row">Antigravity / T3 Code / Cursor<span>JSON</span></summary>
+              <div id="mcpJsonSnippet" class="code-block"></div>
+              <button type="button" class="text-action" id="copyJsonMcpBtn">Копировать JSON</button>
+            </details>
           </div>
+        </section>
 
-          <div class="mcp-agent-card">
-            <div class="mcp-agent-head">
-              <span>Claude Code</span>
-              <button type="button" class="btn btn-ghost" id="copyClaudeMcpBtn" style="height:26px;font-size:12px;padding:0 10px">Копировать</button>
-            </div>
-            <div id="mcpClaudeSnippet" class="code-block"></div>
+        <section>
+          <h2 class="section-label">Пространства</h2>
+          <div class="group">
+            <div id="settingsSpaces"></div>
+            <button type="button" id="settingsAddSpaceBtn" class="group-row text-action">+ Новое пространство</button>
           </div>
+        </section>
 
-          <div class="mcp-agent-card">
-            <div class="mcp-agent-head">
-              <span>Codex</span>
-              <button type="button" class="btn btn-ghost" id="copyCodexMcpBtn" style="height:26px;font-size:12px;padding:0 10px">Копировать</button>
-            </div>
-            <div id="mcpCodexSnippet" class="code-block"></div>
+        <section>
+          <h2 class="section-label">Колонки доски</h2>
+          <div class="group">
+            <div id="columnsManagerList"></div>
+            <form id="addColumnForm" class="group-row">
+              <input id="newColName" class="field-input" placeholder="Новая колонка" required />
+              <input id="newColSlug" class="field-input mono" placeholder="slug" required />
+              <input id="newColColor" class="field-input" type="color" value="#38B26E" aria-label="Цвет колонки" />
+              <button class="text-action" type="submit">Добавить</button>
+            </form>
           </div>
-
-          <div class="mcp-agent-card">
-            <div class="mcp-agent-head">
-              <span>Antigravity / T3 Code / Cursor (JSON)</span>
-              <button type="button" class="btn btn-ghost" id="copyJsonMcpBtn" style="height:26px;font-size:12px;padding:0 10px">Копировать</button>
-            </div>
-            <div id="mcpJsonSnippet" class="code-block"></div>
-          </div>
-        </div>
+        </section>
       </div>
       <div class="composer-footer">
-        <span style="font-size:12.5px;color:var(--text-muted)">CLI: trk setup-mcp · iPhone: Safari → На экран Домой</span>
+        <span>CLI: trk setup-mcp · iPhone: Safari → На экран Домой</span>
         <button type="button" class="btn btn-primary" data-close-modal="settingsModal">Готово</button>
       </div>
     </div>

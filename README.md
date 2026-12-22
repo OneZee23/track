@@ -30,8 +30,9 @@ Most Kanban tools either live in someone else's cloud, ship a 300 MB Electron bu
 
 ## What it does
 
-- **Native macOS desktop app (`Track.app`)** — Cocoa + `WKWebView` via `tao`/`wry`, native Edit/Window menus, zero Electron and zero Node.js.
-- **Built-in MCP server (`2025-03-26`)** — 13 tools and 2 resources over `trk mcp` (`stdio`) or `POST /mcp` (Streamable HTTP) so Claude Code, Codex, Cursor, and other MCP clients can manage your board directly.
+- **Native macOS desktop app (`Track.app`)** — Cocoa + `WKWebView` via `tao`/`wry`, seamless macOS titlebar, native Finder Drag & Drop and file/folder picker, zero Electron and zero Node.js.
+- **Built-in MCP server (`2025-03-26`)** — 15 tools and 2 resources over `trk mcp` (`stdio`) or `POST /mcp` (Streamable HTTP) so Claude Code, Codex, Cursor, and other MCP clients can manage tasks and read attached local file/folder context directly.
+- **Rich Markdown & Local Context** — Markdown descriptions and comments with interactive `- [ ]` checklists, plus attaching local files and entire project folders to tasks (without duplicating bytes into SQLite).
 - **Local-first SQLite** — single file in `~/Library/Application Support/Track/track.db` (or `--db <path>`), WAL mode with `IMMEDIATE` transactions so `Track.app` and `trk mcp` never race on task keys (`WRK-1`, `LIF-1`, …).
 - **Calm, keyboard-first board** — drag-and-drop cards, subtasks, comments, priorities, labels, Board & List views, Focus view, Archive/Logbook, and instant search (`⌘K` / `/`).
 - **Self-hostable headless mode** — build with `--no-default-features` or run via Docker on Linux with token authentication (`TRK_TOKEN`).
@@ -91,7 +92,7 @@ cargo build --locked --release --no-default-features
 
 ## Connecting AI Agents (MCP)
 
-Track exposes **13 MCP tools** (`list_spaces`, `list_columns`, `list_tasks`, `get_task`, `create_task`, `update_task`, `move_task`, `delete_task`, `add_subtask`, `toggle_subtask`, `add_comment`, `archive_done_tasks`, `get_board_summary`) and **2 resources** (`trk://board/summary`, `trk://board/tasks`).
+Track exposes **15 MCP tools** (`list_spaces`, `list_columns`, `list_tasks`, `get_task`, `create_task`, `update_task`, `move_task`, `delete_task`, `add_subtask`, `toggle_subtask`, `add_comment`, `add_attachment`, `remove_attachment`, `archive_done_tasks`, `get_board_summary`) and **2 resources** (`trk://board/summary`, `trk://board/tasks`).
 
 ### Claude Code
 
