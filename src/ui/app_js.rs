@@ -1333,12 +1333,25 @@ pub const APP_JS: &str = r##"(() => {
     updateBoardScroll();
   }
 
+  function updateColumnScrollFades(body) {
+    if (!body) return;
+    const top = body.scrollTop > 2;
+    const bottom = body.scrollTop + body.clientHeight < body.scrollHeight - 2;
+    body.classList.toggle('scroll-fade-top', top);
+    body.classList.toggle('scroll-fade-bottom', bottom);
+  }
+
+  function updateAllColumnScrollFades() {
+    document.querySelectorAll('.column-body').forEach(updateColumnScrollFades);
+  }
+
   function updateBoardScroll() {
     const board = $('boardContainer');
     const end = board.scrollWidth - board.clientWidth;
     $('boardScroll').hidden = end <= 1;
     $('prevColumn').disabled = board.scrollLeft <= 1;
     $('nextColumn').disabled = board.scrollLeft >= end - 1;
+    updateAllColumnScrollFades();
   }
 
   function scrollBoard(direction) {
@@ -1595,6 +1608,10 @@ pub const APP_JS: &str = r##"(() => {
 
     document.querySelectorAll('.column').forEach((colEl) => {
       const colId = colEl.dataset.colId;
+      const colBody = colEl.querySelector('.column-body');
+      if (colBody) {
+        colBody.addEventListener('scroll', () => updateColumnScrollFades(colBody), { passive: true });
+      }
       colEl.addEventListener('dragover', (e) => {
         if (!state.draggingTaskId) return;
         e.preventDefault();

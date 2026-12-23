@@ -780,14 +780,31 @@ svg, .btn-icon {
 .column-body {
   min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  padding: 4px 6px 2px;
+  margin-bottom: 5px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.column-body.scroll-fade-top:not(.scroll-fade-bottom) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 100%);
+}
+
+.column-body.scroll-fade-bottom:not(.scroll-fade-top) {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 20px), transparent 100%);
+}
+
+.column-body.scroll-fade-top.scroll-fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 20px), transparent 100%);
+}
+
 .column.empty .column-body {
   padding: 0;
+  margin-bottom: 0;
 }
 
 /* Space groups inside columns (All Tasks / Focus) */
