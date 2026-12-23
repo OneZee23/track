@@ -798,47 +798,53 @@ svg, .btn-icon {
 }
 
 .space-group + .space-group {
-  margin-top: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .space-group-header {
-  position: sticky;
-  top: -6px;
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 4px 0 3px;
-  margin-bottom: 5px;
-  background: var(--bg-column);
+  height: 24px;
+  padding: 0 2px 0 4px;
+  margin-bottom: 6px;
+  background: transparent;
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
-}
-
-.column.drag-over .space-group-header {
-  background: transparent;
+  color: var(--text-secondary);
+  transition: color var(--motion);
 }
 
 .space-group-header:hover {
-  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .space-group-chevron {
   width: 12px;
-  font-size: 10px;
-  line-height: 1;
+  height: 12px;
+  display: inline-grid;
+  place-items: center;
   color: var(--text-muted);
-  text-align: center;
   flex-shrink: 0;
+  transition: transform var(--motion), color var(--motion);
+}
+
+.space-group-header:hover .space-group-chevron {
+  color: var(--text-secondary);
+}
+
+.space-group.collapsed .space-group-chevron {
+  transform: rotate(-90deg);
 }
 
 .space-group-name {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--text-primary);
+  color: inherit;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -855,9 +861,9 @@ svg, .btn-icon {
 
 .space-group-add {
   margin-left: auto;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
   display: inline-grid;
   place-items: center;
   color: var(--text-muted);
@@ -874,7 +880,7 @@ svg, .btn-icon {
 }
 
 .space-group-add:hover {
-  background: var(--bg-active);
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 

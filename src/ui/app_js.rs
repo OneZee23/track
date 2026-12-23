@@ -1291,7 +1291,7 @@ pub const APP_JS: &str = r##"(() => {
               return `
                 <div class="space-group ${collapsed ? 'collapsed' : ''}" data-space-id="${space.id}" data-group-key="${escapeHtml(gKey)}">
                   <div class="space-group-header" data-toggle-group="${escapeHtml(gKey)}" title="Свернуть или развернуть группу «${escapeHtml(space.name)}»">
-                    <span class="space-group-chevron">${collapsed ? '▸' : '▾'}</span>
+                    <span class="space-group-chevron"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2.2 3.6L5 6.4L7.8 3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                     ${iconT3AreaCube(space.color, 14)}
                     <span class="space-group-name">${escapeHtml(space.name)}</span>
                     <span class="space-group-count">${groupTasks.length}</span>
