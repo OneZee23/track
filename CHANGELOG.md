@@ -6,6 +6,22 @@ Each release lists its date (`YYYY-MM-DD`) and highlights grouped by **Added**, 
 
 ---
 
+## [0.0.4] - 2026-12-23
+
+### Added
+- **Space grouping inside columns & list view**: «Все задачи» and «Фокус» now group tasks by space (`Работа`, `Жизнь`, `OKgpt`, etc.) inside each column and status section by default, with sticky collapsible space headers, per-group `+` quick create, and a toolbar toggle (`По пространствам` / `Без группировки`) persisted in `localStorage`.
+- **1-click completion on cards + 6-second Undo toast**: permanent checkbox on every card (left of title, 26×26 click target) with subtle visual completion feedback and an interactive Undo toast that restores `status`, `position`, and `manual_status_lock` atomically via `expected_revision` so accidental clicks never break ambient Track Sync.
+- **Right-click status menu**: right-clicking any board card or list row opens a status picker right at the cursor to move tasks to any column in 2 clicks.
+- **Per-space column visibility & 4-column default for `LIF` («Жизнь»)**: hides empty `review` and `testing` columns by default for `LIF` so all 4 columns fit simultaneously at 1280px without horizontal scrolling; columns containing tasks are always shown automatically, and any space can be customized via the toolbar `Колонки` popover.
+- **Last active view persistence**: remembers your last opened view or space (`trk_nav_v1`) across restarts.
+
+### Changed
+- **Calm neutral tags**: switched card/list tags to subtle monochrome pills (dark & light themes), capped at 2 tags + `+N`, and suppressed tags that duplicate the task's space name or key.
+- **Upgraded Drag-and-Drop**: smooth horizontal and vertical edge auto-scrolling, crisp 2px insertion indicator, group-aware drop positioning with cross-column new-group hints, scroll position preservation across renders, and SSE reload deferral while dragging.
+- **Asset freshness**: added `Cache-Control: no-cache` to `/assets/app.css` and `/assets/app.js` so `WKWebView` picks up UI upgrades immediately.
+
+---
+
 ## [0.0.3] - 2026-12-22
 
 ### Added
