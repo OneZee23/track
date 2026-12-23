@@ -1,4 +1,15 @@
 pub const APP_JS: &str = r##"(() => {
+  function loadJsonStorage(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  const savedNav = localStorage.getItem('trk_nav_v1');
+
   const state = {
     spaces: [],
     columns: [],
@@ -6,14 +17,20 @@ pub const APP_JS: &str = r##"(() => {
     labels: [],
     authEnabled: false,
     localDesktop: false,
-    activeNav: 'all', // all | focus | archive | space:<id>
+    activeNav: savedNav && savedNav !== 'archive' ? savedNav : 'all', // all | focus | archive | space:<id>
     viewMode: localStorage.getItem('trk_view') || 'board',
+    groupBySpace: localStorage.getItem('trk_group_by_space_v1') !== 'false',
+    collapsedGroups: new Set(),
+    hiddenColsBySpace: loadJsonStorage('trk_hidden_cols_v1', {}),
+    prevStatusByTask: new Map(),
     mobileColSlug: localStorage.getItem('trk_mobile_col') || 'backlog',
     searchQuery: '',
     activeTaskDetail: null,
     descEditing: false,
     createDraft: { spaceId: '', statusId: '', priority: 0, labels: [], attachments: [] },
     draggingTaskId: null,
+    draggingSpaceId: null,
+    pendingReload: false,
     cmdSelectedIdx: 0,
     inlineAddColId: null,
     saveTimer: null,
@@ -29,14 +46,20 @@ pub const APP_JS: &str = r##"(() => {
   ];
 
   function renderTag(label) {
-    const tones = ['green', 'blue', 'gold', 'teal', 'rose', 'sand'];
-    let h = 2166136261;
-    const s = String(label || '').toLowerCase();
-    for (let i = 0; i < s.length; i++) {
-      h ^= s.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return `<span class="t3-tag ${tones[Math.abs(h) % tones.length]}">${escapeHtml(label)}</span>`;
+    return `<span class="t3-tag">${escapeHtml(label)}</span>`;
+  }
+
+  function filterTaskLabels(task) {
+    const labels = task?.labels || [];
+    const spName = String(task?.space_name || '').trim().toLowerCase();
+    const spKey = String(task?.space_key || '').trim().toLowerCase();
+    return labels.filter((lbl) => {
+      const low = String(lbl || '').trim().toLowerCase();
+      if (!low) return false;
+      if (spName && low === spName) return false;
+      if (spKey && low === spKey) return false;
+      return true;
+    });
   }
 
   const $ = (id) => document.getElementById(id);
@@ -280,17 +303,51 @@ pub const APP_JS: &str = r##"(() => {
   const ICON_FINDER = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const ICON_COPY = `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"><rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.6" stroke="currentColor" stroke-width="1.35"/><path d="M10.8 5.2V3.8a1.5 1.5 0 0 0-1.5-1.5H3.8a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h1.4" stroke="currentColor" stroke-width="1.35"/></svg>`;
 
-  function toast(msg) {
+  function toast(msg, opts = {}) {
     const c = $('toastContainer');
+    if (opts.actionLabel) {
+      c.querySelectorAll('[data-toast-action]').forEach((old) => old.remove());
+    }
     const el = document.createElement('div');
     el.className = 'toast';
-    el.textContent = msg;
-    c.appendChild(el);
-    setTimeout(() => {
+    if (opts.actionLabel) el.dataset.toastAction = '1';
+
+    const text = document.createElement('span');
+    text.textContent = msg;
+    el.appendChild(text);
+
+    let closed = false;
+    let timer = null;
+    const dismiss = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.2s ease';
       setTimeout(() => el.remove(), 220);
-    }, 2200);
+    };
+
+    if (opts.actionLabel && typeof opts.onAction === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = opts.actionLabel;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        dismiss();
+        try {
+          await opts.onAction();
+        } catch (err) {
+          toast('Не удалось отменить: ' + err.message);
+        }
+      };
+      el.appendChild(btn);
+    }
+
+    c.appendChild(el);
+    const ms = opts.durationMs || (opts.actionLabel ? 6000 : 2400);
+    timer = setTimeout(dismiss, ms);
+    return dismiss;
   }
 
   async function api(path, opts = {}) {
@@ -470,33 +527,184 @@ pub const APP_JS: &str = r##"(() => {
     const p = $('popover');
     p.classList.remove('open');
     p.innerHTML = '';
+    delete p.dataset.popoverId;
   }
 
-  function openPopover(anchorEl, html, bindFn) {
+  function openPopover(anchorOrPoint, html, bindFn, popoverId = '') {
     const p = $('popover');
     p.innerHTML = html;
+    p.dataset.popoverId = popoverId || '';
     p.classList.add('open');
-    const rect = anchorEl.getBoundingClientRect();
+    const isEl = anchorOrPoint instanceof Element;
+    const rect = isEl
+      ? anchorOrPoint.getBoundingClientRect()
+      : {
+          left: anchorOrPoint?.x ?? 16,
+          right: anchorOrPoint?.x ?? 16,
+          top: anchorOrPoint?.y ?? 16,
+          bottom: anchorOrPoint?.y ?? 16,
+        };
     const popRect = p.getBoundingClientRect();
-    let top = rect.bottom + 6;
-    let left = anchorEl.closest('#drawerProps') ? rect.right - popRect.width : rect.left;
+    let top = isEl ? rect.bottom + 6 : rect.top + 2;
+    let left = isEl && anchorOrPoint.closest('#drawerProps') ? rect.right - popRect.width : rect.left;
     if (top + popRect.height > window.innerHeight - 12) {
-      top = Math.max(12, rect.top - popRect.height - 6);
+      top = Math.max(12, (isEl ? rect.top : rect.top) - popRect.height - (isEl ? 6 : 2));
     }
     if (left + popRect.width > window.innerWidth - 12) {
       left = Math.max(12, window.innerWidth - popRect.width - 12);
     }
-    p.style.top = `${top}px`;
+    p.style.top = `${Math.max(12, top)}px`;
     p.style.left = `${Math.max(12, left)}px`;
     if (bindFn) bindFn(p);
   }
 
   document.addEventListener('mousedown', (e) => {
     const p = $('popover');
-    if (p.classList.contains('open') && !p.contains(e.target) && !e.target.closest('.prop-pill') && !e.target.closest('#drawerMoreBtn')) {
+    if (
+      p.classList.contains('open') &&
+      !p.contains(e.target) &&
+      !e.target.closest('.prop-pill') &&
+      !e.target.closest('#drawerMoreBtn') &&
+      !e.target.closest('#columnsVisBtn')
+    ) {
       closePopover();
     }
   });
+
+  function openStatusContextMenu(x, y, task) {
+    if (!task) return;
+    const rows = state.columns
+      .map(
+        (c) => `
+      <button type="button" class="popover-item ${c.id === task.status_id ? 'active' : ''}" data-ctx-col="${c.id}">
+        ${statusIcon(c, 16)}
+        <span>${escapeHtml(c.name)}</span>
+        ${c.id === task.status_id ? '<span class="check">✓</span>' : ''}
+      </button>`
+      )
+      .join('');
+    const html = `
+      <div class="popover-header">${escapeHtml(task.key)} · Перенести в</div>
+      ${rows}
+      <div class="popover-sep"></div>
+      <button type="button" class="popover-item" data-ctx-open="1">
+        <span>Открыть задачу</span>
+      </button>`;
+    openPopover({ x, y }, html, (p) => {
+      p.querySelectorAll('[data-ctx-col]').forEach((b) => {
+        b.onclick = () => {
+          closePopover();
+          moveTaskToStatus(task.id, b.dataset.ctxCol);
+        };
+      });
+      const openBtn = p.querySelector('[data-ctx-open]');
+      if (openBtn) {
+        openBtn.onclick = () => {
+          closePopover();
+          openTaskDrawer(task.id);
+        };
+      }
+    }, 'status-ctx');
+  }
+
+  function openColumnsVisibilityPopover(anchor, space) {
+    if (!space) return;
+    const pEl = $('popover');
+    if (pEl.classList.contains('open') && pEl.dataset.popoverId === `cols:${space.id}`) {
+      closePopover();
+      return;
+    }
+
+    const renderContent = () => {
+      const hidden = getSpaceHiddenSlugs(space);
+      const spaceTasks = state.tasks.filter((t) => !t.archived && t.space_id === space.id);
+      const countsByCol = new Map();
+      for (const t of spaceTasks) {
+        countsByCol.set(t.status_id, (countsByCol.get(t.status_id) || 0) + 1);
+      }
+      const isLif = String(space.key || '').toUpperCase() === 'LIF';
+      const rows = state.columns
+        .map((col) => {
+          const count = countsByCol.get(col.id) || 0;
+          const isHidden = hidden.has(col.slug);
+          const forced = isHidden && count > 0;
+          const checked = !isHidden;
+          return `
+            <button type="button" class="popover-item ${checked ? 'active' : ''}" data-vis-slug="${escapeHtml(col.slug)}">
+              ${statusIcon(col, 16)}
+              <span style="flex:1">${escapeHtml(col.name)}</span>
+              ${forced ? `<span class="popover-note">${count}</span>` : count > 0 ? `<span class="popover-note">${count}</span>` : ''}
+              <span class="check" style="opacity:${checked ? '1' : '0.18'}">${checked ? '✓' : '—'}</span>
+            </button>`;
+        })
+        .join('');
+
+      const footerActions = [];
+      if (hidden.size > 0) {
+        footerActions.push(`<button type="button" class="popover-item" data-vis-all="1"><span>Показать все колонки</span></button>`);
+      }
+      if (isLif && Object.prototype.hasOwnProperty.call(state.hiddenColsBySpace, space.id)) {
+        footerActions.push(`<button type="button" class="popover-item" data-vis-reset="1"><span>По умолчанию (4 колонки)</span></button>`);
+      }
+
+      const html = `
+        <div class="popover-header">Колонки · ${escapeHtml(space.name)}</div>
+        ${rows}
+        <div class="popover-note" style="padding:4px 10px">Колонки с задачами всегда остаются видны</div>
+        ${footerActions.length ? `<div class="popover-sep"></div>${footerActions.join('')}` : ''}`;
+
+      openPopover(anchor, html, (p) => {
+        p.querySelectorAll('[data-vis-slug]').forEach((btn) => {
+          btn.onclick = () => {
+            const slug = btn.dataset.visSlug;
+            const next = new Set(getSpaceHiddenSlugs(space));
+            if (next.has(slug)) {
+              next.delete(slug);
+            } else {
+              const remaining = state.columns.filter((c) => !next.has(c.slug) && c.slug !== slug);
+              if (remaining.length === 0) {
+                toast('Должна остаться хотя бы одна колонка');
+                return;
+              }
+              next.add(slug);
+            }
+            state.hiddenColsBySpace[space.id] = [...next];
+            saveHiddenColsStorage();
+            renderSpaceFilterPills();
+            renderMobileTabs();
+            renderBoard();
+            const freshAnchor = $('columnsVisBtn') || anchor;
+            anchor = freshAnchor;
+            renderContent();
+          };
+        });
+        const allBtn = p.querySelector('[data-vis-all]');
+        if (allBtn) {
+          allBtn.onclick = () => {
+            state.hiddenColsBySpace[space.id] = [];
+            saveHiddenColsStorage();
+            renderSpaceFilterPills();
+            renderMobileTabs();
+            renderBoard();
+            closePopover();
+          };
+        }
+        const resetBtn = p.querySelector('[data-vis-reset]');
+        if (resetBtn) {
+          resetBtn.onclick = () => {
+            delete state.hiddenColsBySpace[space.id];
+            saveHiddenColsStorage();
+            renderSpaceFilterPills();
+            renderMobileTabs();
+            renderBoard();
+            closePopover();
+          };
+        }
+      }, `cols:${space.id}`);
+    };
+
+    renderContent();
+  }
 
   function openSpacePicker(anchor, currentId, onSelect) {
     const html = state.spaces
@@ -569,8 +777,74 @@ pub const APP_JS: &str = r##"(() => {
     });
   }
 
+  // Storage & layout helpers
+  function saveHiddenColsStorage() {
+    try {
+      localStorage.setItem('trk_hidden_cols_v1', JSON.stringify(state.hiddenColsBySpace));
+    } catch (_) {}
+  }
+
+  function getActiveSpace() {
+    if (!state.activeNav.startsWith('space:')) return null;
+    const id = state.activeNav.slice(6);
+    return state.spaces.find((s) => s.id === id) || null;
+  }
+
+  function shouldGroupBySpace() {
+    return state.groupBySpace && (state.activeNav === 'all' || state.activeNav === 'focus');
+  }
+
+  function getSpaceHiddenSlugs(space) {
+    if (!space) return new Set();
+    if (Object.prototype.hasOwnProperty.call(state.hiddenColsBySpace, space.id)) {
+      return new Set(state.hiddenColsBySpace[space.id] || []);
+    }
+    if (String(space.key || '').toUpperCase() === 'LIF') {
+      return new Set(['review', 'testing']);
+    }
+    return new Set();
+  }
+
+  function getVisibleColumns(tasks) {
+    if (state.activeNav === 'archive') return state.columns;
+    const sp = getActiveSpace();
+    if (!sp) return state.columns;
+    const hidden = getSpaceHiddenSlugs(sp);
+    if (hidden.size === 0) return state.columns;
+    const occupiedColIds = new Set((tasks || []).map((t) => t.status_id));
+    const visible = state.columns.filter((c) => !hidden.has(c.slug) || occupiedColIds.has(c.id));
+    return visible.length ? visible : state.columns;
+  }
+
+  function captureBoardScroll() {
+    const board = $('boardContainer');
+    if (!board) return null;
+    const colTops = new Map();
+    board.querySelectorAll('.column[data-col-id]').forEach((colEl) => {
+      const body = colEl.querySelector('.column-body');
+      if (body) colTops.set(colEl.dataset.colId, body.scrollTop);
+    });
+    return { boardLeft: board.scrollLeft, colTops };
+  }
+
+  function restoreBoardScroll(snap) {
+    if (!snap) return;
+    const board = $('boardContainer');
+    if (!board) return;
+    const prevBehavior = board.style.scrollBehavior;
+    board.style.scrollBehavior = 'auto';
+    board.scrollLeft = snap.boardLeft;
+    board.style.scrollBehavior = prevBehavior;
+    board.querySelectorAll('.column[data-col-id]').forEach((colEl) => {
+      const top = snap.colTops.get(colEl.dataset.colId);
+      const body = colEl.querySelector('.column-body');
+      if (body && typeof top === 'number') body.scrollTop = top;
+    });
+  }
+
   // Data loading
   async function loadBootstrap() {
+    const scrollSnap = state.viewMode === 'board' ? captureBoardScroll() : null;
     const includeArchived = state.activeNav === 'archive';
     const data = await api(`/api/bootstrap?include_archived=${includeArchived ? 'true' : 'false'}`);
     state.spaces = data.spaces;
@@ -580,11 +854,24 @@ pub const APP_JS: &str = r##"(() => {
     state.authEnabled = data.auth_enabled;
     state.localDesktop = Boolean(data.local_desktop);
 
-    if (!state.columns.some((c) => c.slug === state.mobileColSlug) && state.columns.length) {
-      state.mobileColSlug = state.columns[0].slug;
+    if (state.activeNav.startsWith('space:')) {
+      const id = state.activeNav.slice(6);
+      if (!state.spaces.some((s) => s.id === id)) {
+        state.activeNav = 'all';
+        localStorage.setItem('trk_nav_v1', 'all');
+      }
+    }
+
+    const visCols = getVisibleColumns(getFilteredTasks());
+    if (!visCols.some((c) => c.slug === state.mobileColSlug) && visCols.length) {
+      state.mobileColSlug = visCols[0].slug;
     }
 
     renderAll();
+    if (scrollSnap) {
+      restoreBoardScroll(scrollSnap);
+      updateBoardScroll();
+    }
 
     if (state.activeTaskDetail) {
       if (state.tasks.some((t) => t.id === state.activeTaskDetail.id)) {
@@ -674,10 +961,18 @@ pub const APP_JS: &str = r##"(() => {
   async function selectNav(navId) {
     const prev = state.activeNav;
     state.activeNav = navId;
+    if (navId !== 'archive') {
+      localStorage.setItem('trk_nav_v1', navId);
+    }
+    closePopover();
     closeMobileSidebar();
     if (prev === 'archive' || state.activeNav === 'archive') {
       await loadBootstrap();
     } else {
+      const visCols = getVisibleColumns(getFilteredTasks());
+      if (!visCols.some((c) => c.slug === state.mobileColSlug) && visCols.length) {
+        state.mobileColSlug = visCols[0].slug;
+      }
       renderAll();
     }
   }
@@ -709,31 +1004,57 @@ pub const APP_JS: &str = r##"(() => {
   function renderSpaceFilterPills() {
     const wrap = $('spaceFilterPills');
     if (!wrap) return;
-    if (state.activeNav === 'archive' || state.activeNav === 'focus') {
+    if (state.activeNav === 'archive') {
       wrap.innerHTML = '';
       return;
     }
-    const pills = [
-      `<button type="button" class="filter-pill ${state.activeNav === 'all' ? 'active' : ''}" data-quick-nav="all">Все</button>`,
-      ...state.spaces.map((sp) => {
-        const navId = `space:${sp.id}`;
-        return `<button type="button" class="filter-pill ${state.activeNav === navId ? 'active' : ''}" data-quick-nav="${navId}">
-          ${iconT3AreaCube(sp.color, 15)}
-          <span>${escapeHtml(sp.name)}</span>
+
+    if (state.activeNav === 'all' || state.activeNav === 'focus') {
+      wrap.innerHTML = `
+        <span class="toolbar-group-label">Группировка</span>
+        <button type="button" class="filter-pill ${state.groupBySpace ? 'active' : ''}" data-group-mode="space">По пространствам</button>
+        <button type="button" class="filter-pill ${!state.groupBySpace ? 'active' : ''}" data-group-mode="flat">Без группировки</button>`;
+      wrap.querySelectorAll('[data-group-mode]').forEach((b) => {
+        b.onclick = () => {
+          const next = b.dataset.groupMode === 'space';
+          if (state.groupBySpace === next) return;
+          state.groupBySpace = next;
+          localStorage.setItem('trk_group_by_space_v1', String(next));
+          renderSpaceFilterPills();
+          renderView();
+        };
+      });
+      return;
+    }
+
+    const sp = getActiveSpace();
+    if (sp && state.viewMode === 'board') {
+      const tasks = getFilteredTasks();
+      const visCols = getVisibleColumns(tasks);
+      const hiddenCount = Math.max(0, state.columns.length - visCols.length);
+      wrap.innerHTML = `
+        <button type="button" class="filter-pill ${hiddenCount > 0 ? 'active' : ''}" id="columnsVisBtn" title="Настроить видимые колонки для «${escapeHtml(sp.name)}»">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="3.4" height="11" rx="1" stroke="currentColor" stroke-width="1.35"/><rect x="6.3" y="2.5" width="3.4" height="11" rx="1" stroke="currentColor" stroke-width="1.35"/><rect x="10.6" y="2.5" width="3.4" height="11" rx="1" stroke="currentColor" stroke-width="1.35"/></svg>
+          <span>Колонки</span>
+          <span class="col-vis-count">${visCols.length}/${state.columns.length}</span>
         </button>`;
-      }),
-    ];
-    wrap.innerHTML = pills.join('');
-    wrap.querySelectorAll('[data-quick-nav]').forEach((b) => {
-      b.onclick = () => selectNav(b.dataset.quickNav);
-    });
+      const btn = $('columnsVisBtn');
+      if (btn) btn.onclick = () => openColumnsVisibilityPopover(btn, sp);
+      return;
+    }
+
+    wrap.innerHTML = '';
   }
 
   function renderMobileTabs() {
     const tasks = getFilteredTasks();
+    const visibleCols = getVisibleColumns(tasks);
+    if (!visibleCols.some((c) => c.slug === state.mobileColSlug) && visibleCols.length) {
+      state.mobileColSlug = visibleCols[0].slug;
+    }
     const tabs = $('mobileColTabs');
     tabs.style.display = state.viewMode === 'board' && state.activeNav !== 'archive' ? '' : 'none';
-    tabs.innerHTML = state.columns
+    tabs.innerHTML = visibleCols
       .map((col) => {
         const cnt = tasks.filter((t) => t.status_id === col.id).length;
         const active = col.slug === state.mobileColSlug;
@@ -769,13 +1090,104 @@ pub const APP_JS: &str = r##"(() => {
     }
   }
 
-  function renderCardHtml(t, col) {
-    const isDone = col?.is_done;
+  function getToggleDoneTarget(task) {
+    const currentCol = state.columns.find((c) => c.id === task?.status_id);
+    if (!currentCol) return null;
+    if (!currentCol.is_done) {
+      return state.columns.find((c) => c.is_done) || null;
+    }
+    const rememberedId = state.prevStatusByTask.get(task.id);
+    if (rememberedId) {
+      const rememberedCol = state.columns.find((c) => c.id === rememberedId && !c.is_done);
+      if (rememberedCol) return rememberedCol;
+    }
+    return (
+      state.columns.find((c) => c.slug === 'ready' && !c.is_done) ||
+      state.columns.find((c) => c.slug === 'in_progress' && !c.is_done) ||
+      state.columns.find((c) => !c.is_done) ||
+      null
+    );
+  }
+
+  async function moveTaskToStatus(taskId, targetColId, opts = {}) {
+    const task = state.tasks.find((t) => t.id === taskId);
+    const targetCol = state.columns.find((c) => c.id === targetColId);
+    if (!task || !targetCol || task.status_id === targetCol.id) return;
+
+    const prevCol = state.columns.find((c) => c.id === task.status_id);
+    const prevSnapshot = {
+      statusId: task.status_id,
+      colName: prevCol?.name || '',
+      position: task.position,
+      manualStatusLock: Boolean(task.manual_status_lock),
+    };
+    if (!prevCol?.is_done && targetCol.is_done) {
+      state.prevStatusByTask.set(task.id, task.status_id);
+    }
+
+    const payload = { status: targetCol.id };
+    if (typeof opts.position === 'number') payload.position = opts.position;
+
+    try {
+      const moved = await api(`/api/tasks/${task.id}/move`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const movedRevision = moved?.revision;
+      await loadBootstrap();
+
+      const label = targetCol.is_done
+        ? `✓ ${task.key} завершена`
+        : `${task.key} → ${targetCol.name}`;
+      toast(label, {
+        actionLabel: 'Отменить',
+        durationMs: 6000,
+        onAction: async () => {
+          await api(`/api/tasks/${task.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              status: prevSnapshot.statusId,
+              position: prevSnapshot.position,
+              manual_status_lock: prevSnapshot.manualStatusLock,
+              expected_revision: movedRevision,
+            }),
+          });
+          await loadBootstrap();
+          toast(`${task.key} возвращена в «${prevSnapshot.colName}»`);
+        },
+      });
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+      await loadBootstrap().catch(() => {});
+    }
+  }
+
+  async function toggleTaskDone(taskId, containerEl) {
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task || task.archived) return;
+    const destCol = getToggleDoneTarget(task);
+    if (!destCol) return;
+
+    if (containerEl) {
+      containerEl.classList.add('completing');
+      await new Promise((r) => setTimeout(r, 170));
+    }
+    await moveTaskToStatus(taskId, destCol.id);
+  }
+
+  function renderCardHtml(t, col, opts = {}) {
+    const isDone = Boolean(col?.is_done);
+    const showSpace = Boolean(opts.showSpace);
+    const destCol = getToggleDoneTarget(t);
     const prio = priorityIcon(t.priority, false);
     const createdStr = formatCreatedDate(t.created_at);
     const age = getColumnAge(t.status_changed_at || t.updated_at || t.created_at, isDone);
 
-    const tagEls = (t.labels || []).slice(0, 3).map(renderTag);
+    const visibleLabels = filterTaskLabels(t);
+    const tagEls = visibleLabels.slice(0, 2).map(renderTag);
+    if (visibleLabels.length > 2) {
+      tagEls.push(`<span class="t3-tag t3-tag-more" title="${escapeHtml(visibleLabels.slice(2).join(', '))}">+${visibleLabels.length - 2}</span>`);
+    }
     if (t.subtask_total > 0) {
       tagEls.push(`<span class="subtask-pill">${ICON_CHECK}<span>${t.subtask_done}/${t.subtask_total}</span></span>`);
     }
@@ -785,14 +1197,26 @@ pub const APP_JS: &str = r##"(() => {
 
     const tagsBlock = tagEls.length ? `<div class="card-tags">${tagEls.join('')}</div>` : '';
     const ageTitle = `Создана ${createdStr} · В колонке «${col?.name || ''}»: ${age.longLabel}`;
+    const checkAction = isDone ? `Вернуть в «${destCol?.name || 'работу'}»` : 'Отметить готовой';
+
+    const spaceMeta = showSpace
+      ? `${spaceBadge(t.space_color, t.space_name)}<span class="card-space-label">${escapeHtml(t.space_name)}</span>`
+      : '';
 
     return `
-      <article class="card ${isDone ? 'done-card' : ''}" draggable="true" tabindex="0" role="button" data-task-id="${t.id}" data-pos="${t.position}">
-        <div class="card-title">${escapeHtml(t.title)}</div>
+      <article class="card ${isDone ? 'done-card' : ''}" draggable="true" tabindex="0" role="button" data-task-id="${t.id}" data-space-id="${t.space_id}" data-pos="${t.position}">
+        <div class="card-top">
+          <label class="card-check-wrap" title="${escapeHtml(checkAction)}">
+            <input type="checkbox" class="task-check" data-card-complete="${t.id}"
+              aria-label="${escapeHtml(checkAction)}: ${escapeHtml(t.title)}"
+              ${isDone ? 'checked' : ''} ${!destCol || t.archived ? 'disabled' : ''} />
+          </label>
+          <div class="card-title">${escapeHtml(t.title)}</div>
+        </div>
         ${tagsBlock}
         <div class="card-footer">
           <div class="card-key-group">
-            ${spaceBadge(t.space_color, t.space_name)}
+            ${spaceMeta}
             <span class="card-key">${escapeHtml(t.key)}</span>
             ${prio}
           </div>
@@ -806,11 +1230,41 @@ pub const APP_JS: &str = r##"(() => {
       </article>`;
   }
 
+  function groupTasksBySpace(colTasks) {
+    const bySpace = new Map();
+    for (const t of colTasks) {
+      if (!bySpace.has(t.space_id)) bySpace.set(t.space_id, []);
+      bySpace.get(t.space_id).push(t);
+    }
+    const groups = [];
+    for (const sp of state.spaces) {
+      const items = bySpace.get(sp.id);
+      if (items && items.length) {
+        groups.push({ space: sp, tasks: items });
+        bySpace.delete(sp.id);
+      }
+    }
+    for (const [spaceId, items] of bySpace.entries()) {
+      const sample = items[0];
+      groups.push({
+        space: { id: spaceId, name: sample.space_name || 'Пространство', color: sample.space_color || '#8E95A2' },
+        tasks: items,
+      });
+    }
+    return groups;
+  }
+
   function renderBoard() {
+    const scrollSnap = captureBoardScroll();
     const tasks = getFilteredTasks();
+    const visibleCols = getVisibleColumns(tasks);
+    const grouped = shouldGroupBySpace();
+    const showSpaceOnCard = !grouped && (state.activeNav === 'all' || state.activeNav === 'focus');
     const wrap = $('boardContainer');
 
-    wrap.innerHTML = state.columns
+    wrap.classList.toggle('board-compact-cols', visibleCols.length <= 4);
+
+    wrap.innerHTML = visibleCols
       .map((col) => {
         const colTasks = tasks
           .filter((t) => t.status_id === col.id)
@@ -828,6 +1282,31 @@ pub const APP_JS: &str = r##"(() => {
             ? `<form data-inline-col="${col.id}"><input class="inline-add-input" placeholder="Название задачи..." autocomplete="off" /></form>`
             : `<button class="quick-add-btn" data-quick-add="${col.id}">+ Добавить задачу</button>`;
 
+        let bodyHtml = '';
+        if (grouped && colTasks.length) {
+          bodyHtml = groupTasksBySpace(colTasks)
+            .map(({ space, tasks: groupTasks }) => {
+              const gKey = `${col.id}:${space.id}`;
+              const collapsed = state.collapsedGroups.has(gKey);
+              return `
+                <div class="space-group ${collapsed ? 'collapsed' : ''}" data-space-id="${space.id}" data-group-key="${escapeHtml(gKey)}">
+                  <div class="space-group-header" data-toggle-group="${escapeHtml(gKey)}" title="Свернуть или развернуть группу «${escapeHtml(space.name)}»">
+                    <span class="space-group-chevron">${collapsed ? '▸' : '▾'}</span>
+                    ${iconT3AreaCube(space.color, 14)}
+                    <span class="space-group-name">${escapeHtml(space.name)}</span>
+                    <span class="space-group-count">${groupTasks.length}</span>
+                    <button type="button" class="space-group-add" data-group-add-col="${col.id}" data-group-add-space="${space.id}" title="Создать задачу в «${escapeHtml(space.name)}»">+</button>
+                  </div>
+                  <div class="space-group-cards">
+                    ${groupTasks.map((t) => renderCardHtml(t, col, { showSpace: false })).join('')}
+                  </div>
+                </div>`;
+            })
+            .join('');
+        } else {
+          bodyHtml = colTasks.map((t) => renderCardHtml(t, col, { showSpace: showSpaceOnCard })).join('');
+        }
+
         return `
           <div class="column ${mobileActive} ${colTasks.length ? '' : 'empty'}" data-col-id="${col.id}">
             <div class="column-header">
@@ -842,13 +1321,14 @@ pub const APP_JS: &str = r##"(() => {
               </div>
             </div>
             <div class="column-body" data-drop-col="${col.id}">
-              ${colTasks.map((t) => renderCardHtml(t, col)).join('')}
+              ${bodyHtml}
             </div>
             ${inlineForm}
           </div>`;
       })
       .join('');
 
+    restoreBoardScroll(scrollSnap);
     bindBoardInteractions();
     updateBoardScroll();
   }
@@ -872,6 +1352,182 @@ pub const APP_JS: &str = r##"(() => {
   $('prevColumn').onclick = () => scrollBoard(-1);
   $('nextColumn').onclick = () => scrollBoard(1);
 
+  // Smooth DnD edge auto-scroll & insertion indicator helpers
+  const dragScroll = { vx: 0, vy: 0, colBody: null, rafId: 0 };
+
+  function stepDragAutoScroll() {
+    dragScroll.rafId = 0;
+    if (!state.draggingTaskId || (dragScroll.vx === 0 && dragScroll.vy === 0)) return;
+    const board = $('boardContainer');
+    if (board && dragScroll.vx !== 0) {
+      board.scrollLeft += dragScroll.vx;
+    }
+    if (dragScroll.colBody && dragScroll.vy !== 0) {
+      dragScroll.colBody.scrollTop += dragScroll.vy;
+    }
+    dragScroll.rafId = requestAnimationFrame(stepDragAutoScroll);
+  }
+
+  function updateDragAutoScroll(clientX, clientY, colBody) {
+    const board = $('boardContainer');
+    if (!board || !state.draggingTaskId) return;
+    const rect = board.getBoundingClientRect();
+    const edgeX = 64;
+    let vx = 0;
+    if (clientX - rect.left < edgeX) {
+      const ratio = 1 - Math.max(0, clientX - rect.left) / edgeX;
+      vx = -Math.max(3, Math.round(16 * ratio));
+    } else if (rect.right - clientX < edgeX) {
+      const ratio = 1 - Math.max(0, rect.right - clientX) / edgeX;
+      vx = Math.max(3, Math.round(16 * ratio));
+    }
+
+    let vy = 0;
+    if (colBody) {
+      const bRect = colBody.getBoundingClientRect();
+      const edgeY = 48;
+      if (clientY - bRect.top < edgeY) {
+        const ratio = 1 - Math.max(0, clientY - bRect.top) / edgeY;
+        vy = -Math.max(2, Math.round(12 * ratio));
+      } else if (bRect.bottom - clientY < edgeY) {
+        const ratio = 1 - Math.max(0, bRect.bottom - clientY) / edgeY;
+        vy = Math.max(2, Math.round(12 * ratio));
+      }
+    }
+
+    dragScroll.vx = vx;
+    dragScroll.vy = vy;
+    dragScroll.colBody = colBody || null;
+    if ((vx !== 0 || vy !== 0) && !dragScroll.rafId) {
+      dragScroll.rafId = requestAnimationFrame(stepDragAutoScroll);
+    }
+  }
+
+  function stopDragAutoScroll() {
+    dragScroll.vx = 0;
+    dragScroll.vy = 0;
+    dragScroll.colBody = null;
+    if (dragScroll.rafId) {
+      cancelAnimationFrame(dragScroll.rafId);
+      dragScroll.rafId = 0;
+    }
+  }
+
+  function clearDropIndicators() {
+    document.querySelectorAll('.drop-indicator, .new-space-drop-hint').forEach((el) => el.remove());
+  }
+
+  function cleanupDragState() {
+    stopDragAutoScroll();
+    clearDropIndicators();
+    $('boardContainer')?.classList.remove('is-dragging');
+    document.querySelectorAll('.column.drag-over').forEach((c) => c.classList.remove('drag-over'));
+    document.querySelectorAll('.card.dragging').forEach((c) => c.classList.remove('dragging'));
+    state.draggingTaskId = null;
+    state.draggingSpaceId = null;
+    if (state.pendingReload) {
+      state.pendingReload = false;
+      loadBootstrap().catch(() => {});
+    }
+  }
+
+  $('boardContainer').addEventListener('dragover', (e) => {
+    if (!state.draggingTaskId) return;
+    e.preventDefault();
+    const colBody = e.target.closest('.column')?.querySelector('.column-body') || null;
+    updateDragAutoScroll(e.clientX, e.clientY, colBody);
+  });
+
+  function findGroupInColumn(colEl, spaceId) {
+    if (!spaceId) return null;
+    return [...colEl.querySelectorAll('.space-group')].find((g) => g.dataset.spaceId === spaceId) || null;
+  }
+
+  function computeDropTarget(colEl, clientY, draggingSpaceId) {
+    const body = colEl.querySelector('.column-body');
+    if (!body) return null;
+    const grouped = shouldGroupBySpace();
+
+    if (grouped && draggingSpaceId) {
+      const groupEl = findGroupInColumn(colEl, draggingSpaceId);
+      if (groupEl) {
+        const cardsWrap = groupEl.querySelector('.space-group-cards');
+        const cards = [...cardsWrap.querySelectorAll('.card:not(.dragging)')];
+        let prevPos = null;
+        let nextPos = null;
+        let insertBeforeEl = null;
+        for (const c of cards) {
+          const rect = c.getBoundingClientRect();
+          const pos = parseFloat(c.dataset.pos);
+          if (clientY < rect.top + rect.height / 2) {
+            nextPos = pos;
+            insertBeforeEl = c;
+            break;
+          }
+          prevPos = pos;
+        }
+        const newPos =
+          prevPos === null && nextPos === null
+            ? 1000
+            : prevPos === null
+            ? nextPos - 500
+            : nextPos === null
+            ? prevPos + 1000
+            : (prevPos + nextPos) / 2;
+        return { kind: 'group', container: cardsWrap, insertBeforeEl, newPos, collapsed: groupEl.classList.contains('collapsed') };
+      }
+
+      const allCards = [...body.querySelectorAll('.card:not(.dragging)')];
+      const maxPos = allCards.reduce((m, c) => Math.max(m, parseFloat(c.dataset.pos) || 0), 0);
+      return { kind: 'new-group', container: body, insertBeforeEl: null, newPos: maxPos ? maxPos + 1000 : 1000 };
+    }
+
+    const cards = [...body.querySelectorAll('.card:not(.dragging)')];
+    let prevPos = null;
+    let nextPos = null;
+    let insertBeforeEl = null;
+    for (const c of cards) {
+      const rect = c.getBoundingClientRect();
+      const pos = parseFloat(c.dataset.pos);
+      if (clientY < rect.top + rect.height / 2) {
+        nextPos = pos;
+        insertBeforeEl = c;
+        break;
+      }
+      prevPos = pos;
+    }
+    const newPos =
+      prevPos === null && nextPos === null
+        ? 1000
+        : prevPos === null
+        ? nextPos - 500
+        : nextPos === null
+        ? prevPos + 1000
+        : (prevPos + nextPos) / 2;
+    return { kind: 'flat', container: body, insertBeforeEl, newPos };
+  }
+
+  function renderDropIndicator(colEl, target) {
+    clearDropIndicators();
+    if (!target) return;
+    if (target.kind === 'new-group') {
+      const sp = state.spaces.find((s) => s.id === state.draggingSpaceId);
+      const hint = document.createElement('div');
+      hint.className = 'new-space-drop-hint';
+      hint.innerHTML = `${iconT3AreaCube(sp?.color || '#8E95A2', 14)}<span>В группу «${escapeHtml(sp?.name || 'Пространство')}»</span>`;
+      target.container.appendChild(hint);
+      return;
+    }
+    if (target.collapsed) return;
+    const line = document.createElement('div');
+    line.className = 'drop-indicator';
+    if (target.insertBeforeEl) {
+      target.container.insertBefore(line, target.insertBeforeEl);
+    } else {
+      target.container.appendChild(line);
+    }
+  }
+
   function activateOnKey(event) {
     if (event.target !== event.currentTarget || !['Enter', ' '].includes(event.key)) return;
     event.preventDefault();
@@ -880,66 +1536,152 @@ pub const APP_JS: &str = r##"(() => {
 
   function bindBoardInteractions() {
     document.querySelectorAll('.card').forEach((card) => {
-      card.onclick = () => openTaskDrawer(card.dataset.taskId);
+      card.onclick = (e) => {
+        if (e.target.closest('.card-check-wrap')) return;
+        openTaskDrawer(card.dataset.taskId);
+      };
       card.onkeydown = activateOnKey;
+      card.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const t = state.tasks.find((x) => x.id === card.dataset.taskId);
+        if (t && !t.archived) openStatusContextMenu(e.clientX, e.clientY, t);
+      });
       card.addEventListener('dragstart', (e) => {
+        if (e.target.closest('.card-check-wrap')) {
+          e.preventDefault();
+          return;
+        }
+        closePopover();
         state.draggingTaskId = card.dataset.taskId;
+        state.draggingSpaceId = card.dataset.spaceId || null;
+        $('boardContainer')?.classList.add('is-dragging');
         card.classList.add('dragging');
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', card.dataset.taskId);
       });
-      card.addEventListener('dragend', () => {
-        card.classList.remove('dragging');
-        state.draggingTaskId = null;
-        document.querySelectorAll('.column.drag-over').forEach((c) => c.classList.remove('drag-over'));
-      });
+      card.addEventListener('dragend', cleanupDragState);
+    });
+
+    document.querySelectorAll('.card-check-wrap').forEach((wrap) => {
+      wrap.addEventListener('mousedown', (e) => e.stopPropagation());
+      wrap.addEventListener('click', (e) => e.stopPropagation());
+    });
+
+    document.querySelectorAll('[data-card-complete]').forEach((cb) => {
+      cb.onchange = async (e) => {
+        e.stopPropagation();
+        cb.disabled = true;
+        const card = cb.closest('.card');
+        await toggleTaskDone(cb.dataset.cardComplete, card);
+      };
+    });
+
+    document.querySelectorAll('[data-toggle-group]').forEach((hdr) => {
+      hdr.onclick = (e) => {
+        if (e.target.closest('[data-group-add-col]')) return;
+        const key = hdr.dataset.toggleGroup;
+        if (state.collapsedGroups.has(key)) state.collapsedGroups.delete(key);
+        else state.collapsedGroups.add(key);
+        renderBoard();
+      };
+    });
+
+    document.querySelectorAll('[data-group-add-col]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openCreateModal(btn.dataset.groupAddCol, btn.dataset.groupAddSpace);
+      };
     });
 
     document.querySelectorAll('.column').forEach((colEl) => {
       const colId = colEl.dataset.colId;
       colEl.addEventListener('dragover', (e) => {
+        if (!state.draggingTaskId) return;
         e.preventDefault();
         colEl.classList.add('drag-over');
+        const target = computeDropTarget(colEl, e.clientY, state.draggingSpaceId);
+        renderDropIndicator(colEl, target);
+        updateDragAutoScroll(e.clientX, e.clientY, colEl.querySelector('.column-body'));
       });
       colEl.addEventListener('dragleave', (e) => {
-        if (!colEl.contains(e.relatedTarget)) colEl.classList.remove('drag-over');
+        if (!colEl.contains(e.relatedTarget)) {
+          colEl.classList.remove('drag-over');
+          colEl.querySelectorAll('.drop-indicator, .new-space-drop-hint').forEach((el) => el.remove());
+        }
       });
       colEl.addEventListener('drop', async (e) => {
         e.preventDefault();
-        colEl.classList.remove('drag-over');
         const taskId = state.draggingTaskId || e.dataTransfer.getData('text/plain');
-        if (!taskId) return;
+        const draggingSpaceId = state.draggingSpaceId || state.tasks.find((t) => t.id === taskId)?.space_id || null;
+        const target = computeDropTarget(colEl, e.clientY, draggingSpaceId);
+        const newPos = target ? target.newPos : 1000;
+        const scrollSnap = captureBoardScroll();
 
-        const body = colEl.querySelector('.column-body');
-        const cards = [...body.querySelectorAll('.card:not(.dragging)')];
-        let prevPos = null, nextPos = null;
-        for (const c of cards) {
-          const rect = c.getBoundingClientRect();
-          const pos = parseFloat(c.dataset.pos);
-          if (e.clientY < rect.top + rect.height / 2) { nextPos = pos; break; }
-          prevPos = pos;
-        }
-        let newPos = prevPos === null && nextPos === null ? 1000
-          : prevPos === null ? nextPos - 500
-          : nextPos === null ? prevPos + 1000
-          : (prevPos + nextPos) / 2;
+        stopDragAutoScroll();
+        clearDropIndicators();
+        colEl.classList.remove('drag-over');
+        $('boardContainer')?.classList.remove('is-dragging');
+        state.draggingTaskId = null;
+        state.draggingSpaceId = null;
+        if (!taskId) return;
 
         const task = state.tasks.find((t) => t.id === taskId);
         const targetCol = state.columns.find((c) => c.id === colId);
+        const changedColumn = Boolean(task && targetCol && task.status_id !== colId);
+        const prevCol = task ? state.columns.find((c) => c.id === task.status_id) : null;
+        const prevSnapshot = task
+          ? {
+              statusId: task.status_id,
+              colName: prevCol?.name || '',
+              position: task.position,
+              manualStatusLock: Boolean(task.manual_status_lock),
+            }
+          : null;
+
         if (task && targetCol) {
-          if (task.status_id !== colId) {
+          if (changedColumn) {
+            if (!prevCol?.is_done && targetCol.is_done) {
+              state.prevStatusByTask.set(task.id, task.status_id);
+            }
             task.status_changed_at = new Date().toISOString();
           }
           task.status_id = colId;
           task.status_slug = targetCol.slug;
           task.position = newPos;
           renderAll();
+          restoreBoardScroll(scrollSnap);
+          updateBoardScroll();
         }
         try {
-          await api(`/api/tasks/${taskId}/move`, {
+          const moved = await api(`/api/tasks/${taskId}/move`, {
             method: 'POST',
             body: JSON.stringify({ status: colId, position: newPos }),
           });
+          if (task && moved?.revision) task.revision = moved.revision;
+          if (changedColumn && task && targetCol && targetCol.is_done && prevSnapshot) {
+            const movedRevision = moved?.revision;
+            toast(`✓ ${task.key} завершена`, {
+              actionLabel: 'Отменить',
+              durationMs: 6000,
+              onAction: async () => {
+                await api(`/api/tasks/${task.id}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({
+                    status: prevSnapshot.statusId,
+                    position: prevSnapshot.position,
+                    manual_status_lock: prevSnapshot.manualStatusLock,
+                    expected_revision: movedRevision,
+                  }),
+                });
+                await loadBootstrap();
+                toast(`${task.key} возвращена в «${prevSnapshot.colName}»`);
+              },
+            });
+          }
+          if (state.pendingReload) {
+            state.pendingReload = false;
+            await loadBootstrap();
+          }
         } catch (err) {
           toast('Ошибка: ' + err.message);
           loadBootstrap();
@@ -1002,20 +1744,40 @@ pub const APP_JS: &str = r##"(() => {
   function renderList() {
     const tasks = getFilteredTasks();
     const wrap = $('listContainer');
+    const grouped = shouldGroupBySpace();
 
     if (state.activeNav === 'archive') {
       wrap.innerHTML = tasks.length
-        ? `<div class="list-group-header">${iconT3Logbook(15)}<span>Журнал</span><span class="column-count">${tasks.length}</span></div>${tasks.map(renderListRow).join('')}`
+        ? `<div class="list-group-header">${iconT3Logbook(15)}<span>Журнал</span><span class="column-count">${tasks.length}</span></div>${tasks.map((t) => renderListRow(t, true)).join('')}`
         : `<div style="padding:56px;text-align:center;color:var(--text-muted);font-size:15px">Журнал пуст</div>`;
     } else {
       const sections = state.columns
         .map((col) => {
-          const colTasks = tasks.filter((t) => t.status_id === col.id);
+          const colTasks = tasks
+            .filter((t) => t.status_id === col.id)
+            .sort((a, b) => a.position - b.position);
           if (!colTasks.length) return '';
+          let rowsHtml = '';
+          if (grouped) {
+            rowsHtml = groupTasksBySpace(colTasks)
+              .map(
+                ({ space, tasks: gTasks }) => `
+                  <div class="list-space-header">
+                    ${iconT3AreaCube(space.color, 14)}
+                    <span>${escapeHtml(space.name)}</span>
+                    <span class="space-group-count">${gTasks.length}</span>
+                  </div>
+                  ${gTasks.map((t) => renderListRow(t, false)).join('')}`
+              )
+              .join('');
+          } else {
+            const showSpace = state.activeNav === 'all' || state.activeNav === 'focus';
+            rowsHtml = colTasks.map((t) => renderListRow(t, showSpace)).join('');
+          }
           return `
             <div>
               <div class="list-group-header">${statusIcon(col, 16)}<span>${escapeHtml(col.name)}</span><span class="column-count">${colTasks.length}</span></div>
-              ${colTasks.map(renderListRow).join('')}
+              ${rowsHtml}
             </div>`;
         })
         .join('');
@@ -1027,45 +1789,41 @@ pub const APP_JS: &str = r##"(() => {
         if (!event.target.closest('input')) openTaskDrawer(row.dataset.listTask);
       };
       row.onkeydown = activateOnKey;
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const t = state.tasks.find((x) => x.id === row.dataset.listTask);
+        if (t && !t.archived) openStatusContextMenu(e.clientX, e.clientY, t);
+      });
     });
 
     wrap.querySelectorAll('[data-complete]').forEach((checkbox) => {
       checkbox.onchange = async () => {
         checkbox.disabled = true;
-        try {
-          await api(`/api/tasks/${checkbox.dataset.complete}/move`, {
-            method: 'POST',
-            body: JSON.stringify({ status: checkbox.dataset.destination }),
-          });
-          await loadBootstrap();
-        } catch (err) {
-          checkbox.checked = !checkbox.checked;
-          checkbox.disabled = false;
-          toast('Ошибка: ' + err.message);
-        }
+        await toggleTaskDone(checkbox.dataset.complete, checkbox.closest('.list-row'));
       };
     });
   }
 
-  function renderListRow(t) {
+  function renderListRow(t, showSpace = true) {
     const col = state.columns.find((c) => c.id === t.status_id);
     const createdStr = formatCreatedDate(t.created_at);
     const age = getColumnAge(t.status_changed_at || t.updated_at || t.created_at, col?.is_done);
-    const tags = (t.labels || []).slice(0, 2).map(renderTag).join('');
-    const destination = state.columns.find((c) => c.is_done !== col?.is_done);
-    const action = col?.is_done ? 'Вернуть в работу' : 'Завершить';
+    const visibleLabels = filterTaskLabels(t);
+    const tags = visibleLabels.slice(0, 2).map(renderTag).join('');
+    const destination = getToggleDoneTarget(t);
+    const action = col?.is_done ? `Вернуть в «${destination?.name || 'работу'}»` : 'Завершить';
 
     return `
       <div class="list-row ${col?.is_done ? 'done' : ''}" data-list-task="${t.id}" tabindex="0">
-        <input type="checkbox" class="task-check" data-complete="${t.id}" data-destination="${destination?.id || ''}"
-          aria-label="${action}: ${escapeHtml(t.title)}" title="${destination ? escapeHtml(destination.name) : 'Нет подходящей колонки'}"
+        <input type="checkbox" class="task-check" data-complete="${t.id}"
+          aria-label="${escapeHtml(action)}: ${escapeHtml(t.title)}" title="${destination ? escapeHtml(action) : 'Нет подходящей колонки'}"
           ${col?.is_done ? 'checked' : ''} ${!destination || t.archived ? 'disabled' : ''} />
         <span class="list-row-title">${escapeHtml(t.title)}</span>
         ${tags}
         ${priorityIcon(t.priority, false)}
         ${t.subtask_total > 0 ? `<span class="subtask-pill">${t.subtask_done}/${t.subtask_total}</span>` : ''}
         ${t.attachment_count > 0 ? `<span class="attach-pill" title="Файлов и папок: ${t.attachment_count}">${ICON_CLIP}${t.attachment_count}</span>` : ''}
-        <span class="card-key-group">${spaceBadge(t.space_color, t.space_name)}<span class="card-key">${escapeHtml(t.key)}</span></span>
+        <span class="card-key-group">${showSpace ? spaceBadge(t.space_color, t.space_name) : ''}<span class="card-key">${escapeHtml(t.key)}</span></span>
         <span class="card-age" title="Создана ${createdStr} · В колонке: ${age.longLabel}">
           <span class="desktop-only">${createdStr}</span>
           <span class="age-pill ${age.cls}">${age.shortLabel}</span>
@@ -1442,10 +2200,10 @@ pub const APP_JS: &str = r##"(() => {
   }
 
   // Create Composer
-  function openCreateModal(defaultColId) {
-    const defaultSpaceId = state.activeNav.startsWith('space:')
-      ? state.activeNav.slice(6)
-      : state.spaces[0]?.id || '';
+  function openCreateModal(defaultColId, explicitSpaceId) {
+    const defaultSpaceId =
+      explicitSpaceId ||
+      (state.activeNav.startsWith('space:') ? state.activeNav.slice(6) : state.spaces[0]?.id || '');
     const defaultStatusId = defaultColId || state.columns[0]?.id || '';
 
     state.createDraft = {
@@ -1695,18 +2453,24 @@ pub const APP_JS: &str = r##"(() => {
   }
 
   // SSE Live Sync + silent focus refresh for stdio MCP agents
+  function requestSyncReload() {
+    if (state.draggingTaskId) {
+      state.pendingReload = true;
+      return;
+    }
+    loadBootstrap().catch(() => {});
+  }
+
   function connectSse() {
     if (state.sse) state.sse.close();
     const es = new EventSource('/api/events');
     state.sse = es;
     es.onopen = () => $('offlinePill').classList.remove('visible');
-    es.addEventListener('board', () => loadBootstrap().catch(() => {}));
+    es.addEventListener('board', requestSyncReload);
     es.onerror = () => $('offlinePill').classList.add('visible');
   }
 
-  window.addEventListener('focus', () => {
-    loadBootstrap().catch(() => {});
-  });
+  window.addEventListener('focus', requestSyncReload);
 
   // Bindings
   $('authForm').onsubmit = async (e) => {
@@ -1794,7 +2558,7 @@ pub const APP_JS: &str = r##"(() => {
     btn.onclick = () => {
       state.viewMode = btn.dataset.view;
       localStorage.setItem('trk_view', state.viewMode);
-      renderHeader(); renderMobileTabs(); renderView();
+      renderHeader(); renderSpaceFilterPills(); renderMobileTabs(); renderView();
     };
   });
 
@@ -1963,6 +2727,7 @@ pub const APP_JS: &str = r##"(() => {
       });
       $('spaceModal').classList.remove('open');
       state.activeNav = `space:${sp.id}`;
+      localStorage.setItem('trk_nav_v1', state.activeNav);
       await loadBootstrap();
     } catch (err) {
       toast(err.message);
